@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.17 — 2026-12-25
 
 - Each account and chat keeps its own draft, reply and edit. Editing literal commands no longer executes them. Invalid contact addresses stop removal.
 - Creating an existing room preserves its settings. Invitations keep existing affiliations and bans. Nick and autojoin changes keep additional bookmark fields.
