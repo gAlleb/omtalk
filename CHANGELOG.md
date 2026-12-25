@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.18 — 2026-12-25
+
+- Install rustfmt and Clippy on the selected Rust toolchain before running checks on a clean CI runner. This restores binary builds after the 0.1.17 release job failed.
+- Includes the 0.1.17 fixes for per-chat drafts and edits, room permissions, history recovery, read markers, attachment handling and audio. The client code is unchanged from that tag.
+
 ## 0.1.17 — 2026-12-25
 
 - Each account and chat keeps its own draft, reply and edit. Editing literal commands no longer executes them. Invalid contact addresses stop removal.
