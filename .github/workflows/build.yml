@@ -27,6 +27,10 @@ jobs:
         with:
           install_args: rust zig cmake uv github:rust-cross/cargo-zigbuild
 
+      # mise selects the pinned Rust toolchain, which can have a minimal profile.
+      - name: Install rustfmt and Clippy for the active toolchain
+        run: rustup component add rustfmt clippy
+
       - uses: actions/cache@v5
         with:
           path: |
