@@ -22,12 +22,19 @@ use ratatui::Terminal;
 use tokio::sync::mpsc;
 use xmpp_parsers::message::{Lang, Message};
 
-use crate::app::{Action, App, ChatKind, Connection, Delivery, DeviceRow, Line, MediaState};
+use crate::app::{Action, App, ChatKind, Connection, Delivery, DeviceRow, Line, MediaState, UnreadPage};
 use crate::clipboard;
 use crate::config::{self, AccountEntry, Config};
 use crate::services::{Listing, Request};
 use crate::settings::Written;
 use crate::view::{self, Pictures};
+
+mod attachments;
+mod paste;
+use attachments::{
+    analyse_audio, attachment_delivery, fetch_if_media, fetch_media, prepare_media, thumbnail, upload,
+};
+use paste::{PasteTarget, read_clipboard};
 
 /// How many messages of each chat are loaded on start.
 const HISTORY: usize = 300;
@@ -113,33 +120,20 @@ impl Options {
 /// device twice, sharing a resource the server gives to the last one in, each pushing
 /// the other out. Other accounts on the same database run side by side, as before.
 pub fn lock_accounts(options: &Options) -> Result<Vec<std::fs::File>, String> {
-    let stem = options
-        .db
-        .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let dir = options.db.parent().map(PathBuf::from).unwrap_or_default();
-    let _ = std::fs::create_dir_all(&dir);
     options
         .config
         .accounts
         .iter()
         .map(|account| {
-            let path = dir.join(format!("{stem}.{}.lock", account.jid));
-            let file = std::fs::OpenOptions::new()
-                .create(true)
-                .truncate(false)
-                .write(true)
-                .open(&path)
-                .map_err(|e| format!("{}: {e}", path.display()))?;
-            match file.try_lock() {
-                Ok(()) => Ok(file),
-                Err(std::fs::TryLockError::WouldBlock) => Err(trf!(
+            let jid = account.jid.parse::<BareJid>().map_err(|e| format!("{}: {e}", account.jid))?;
+            match omtalk_store::lock_account(&options.db, &jid) {
+                Ok(file) => Ok(file),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => Err(trf!(
                     "{} is open in another omtalk already: a second client of the same account here needs a database of its own, as: omtalk --db ~/.local/share/omtalk/second.db",
                     "{} уже открыт в другом omtalk: второму клиенту того же аккаунта на этой машине нужна своя база, например: omtalk --db ~/.local/share/omtalk/second.db",
                     account.jid
                 )),
-                Err(std::fs::TryLockError::Error(e)) => Err(format!("{}: {e}", path.display())),
+                Err(e) => Err(format!("{}: {e}", options.db.display())),
             }
         })
         .collect()
@@ -188,6 +182,13 @@ pub fn prepare_accounts(options: &Options) -> Result<Vec<AccountConfig>, String>
         .collect()
 }
 
+enum HistoryRequest {
+    Earlier,
+    Later,
+    Search,
+    FirstUnread,
+}
+
 /// What tasks tell the interface.
 enum Msg {
     NotificationRead {
@@ -221,7 +222,14 @@ enum Msg {
         corrected_in_store: bool,
     },
     /// A chat's history from the store, for a chat opened again: before what it has.
+    FetchedHistory {
+        opening: u64,
+        account: BareJid,
+        peer: BareJid,
+        result: Result<omtalk_omemo::CatchUp, String>,
+    },
     Restored {
+        opening: u64,
         account: BareJid,
         chat: BareJid,
         lines: Vec<Line>,
@@ -241,6 +249,7 @@ enum Msg {
         state: Connection,
     },
     Devices {
+        opening: u64,
         account: BareJid,
         jid: BareJid,
         rows: Vec<DeviceRow>,
@@ -286,6 +295,7 @@ enum Msg {
         url: String,
         image: image::DynamicImage,
     },
+    NoPreview(String),
     /// A line for the status bar, about no account in particular.
     Status(String),
     /// A content message's "active" reached the stream; restore any newer typing state.
@@ -326,9 +336,11 @@ enum Msg {
         account: BareJid,
         id: String,
         link: String,
+        source: PathBuf,
+        cached: Option<(String, PathBuf)>,
     },
     /// A file to offer for sending (a picture pasted from the clipboard).
-    Offer(PathBuf),
+    Offer(PasteTarget, PathBuf),
     /// A room's name.
     RoomName {
         account: BareJid,
@@ -349,13 +361,32 @@ enum Msg {
     },
     /// A chat from a search result on (see [`Action::Jump`]).
     Jumped {
+        opening: u64,
         account: BareJid,
         chat: BareJid,
         lines: Vec<Line>,
         at: i64,
+        has_newer: bool,
+        unread: bool,
+    },
+    Newer {
+        opening: u64,
+        account: BareJid,
+        chat: BareJid,
+        lines: Vec<Line>,
+        after: Option<(i64, i64)>,
+        has_newer: bool,
+    },
+    PageError {
+        request: HistoryRequest,
+        opening: u64,
+        account: BareJid,
+        chat: BareJid,
+        reason: String,
     },
     /// A chat's messages before those shown (see [`Action::Older`]).
     Older {
+        opening: u64,
         account: BareJid,
         chat: BareJid,
         lines: Vec<Line>,
@@ -374,6 +405,10 @@ enum Msg {
         nick: Option<String>,
     },
     /// Names the account's contacts have in its roster (none: the address shows).
+    RemovedContact {
+        account: BareJid,
+        jid: BareJid,
+    },
     Names {
         account: BareJid,
         names: Vec<(BareJid, Option<String>)>,
@@ -394,14 +429,19 @@ enum Msg {
         members: Vec<BareJid>,
     },
     /// The keys window's devices, or why not.
-    Keys(Result<Vec<crate::keys::KeyRow>, String>),
+    Keys {
+        token: String,
+        account: BareJid,
+        peer: Option<BareJid>,
+        rows: Result<Vec<crate::keys::KeyRow>, String>,
+    },
     /// A device's trust changed: the pane beside that chat reads them again.
     DevicesStale {
         account: BareJid,
         jid: BareJid,
     },
     /// Text from a clipboard, for the input.
-    Paste(String),
+    Paste(PasteTarget, String),
     /// Server read positions (XEP-0490). Count only when applied to the UI:
     /// the user may read further while this event waits in the queue.
     ReadMarks {
@@ -435,12 +475,16 @@ enum Msg {
     },
     /// What an address offers, for the services window.
     Listed {
+        token: String,
+        account: BareJid,
         jid: Jid,
         node: Option<String>,
         listing: Result<Listing, String>,
     },
     /// The answer to a command step.
     Stepped {
+        token: String,
+        account: BareJid,
         jid: Jid,
         title: String,
         step: Result<CommandStep, String>,
@@ -670,9 +714,6 @@ pub async fn run(options: Options, configs: Vec<AccountConfig>) -> Result<(), St
             }
         }
     }
-    for chat in &mut app.chats {
-        prepare_media(&mut chat.lines, &shared);
-    }
     tokio::spawn(pump(events, shared.clone()));
     // The chat open when omtalk was left, else the first account's server channel.
     // Opening it asks for what its panes show (the peer's devices).
@@ -692,6 +733,7 @@ pub async fn run(options: Options, configs: Vec<AccountConfig>) -> Result<(), St
 
     let picker = crate::terminal_backend::image_picker();
     let mut pictures = Pictures::new();
+    let mut first_frame = true;
     let mut terminal = Terminal::new(StableBackend::new(io::stdout())).map_err(|e| e.to_string())?;
     terminal.clear().map_err(|e| e.to_string())?;
     let mut input = EventStream::new();
@@ -716,10 +758,62 @@ pub async fn run(options: Options, configs: Vec<AccountConfig>) -> Result<(), St
     // Folded folders and accounts, kept as they change.
     let mut folded = app.collapsed.clone();
     let mut opened = app.current().map(|c| format!("{}\t{}", c.account, c.jid));
+    // One writer preserves keypress order even when the last action is Quit.
+    let config_path = options.config_path.clone();
+    let status_tx = shared.tx.clone();
+    let (settings_tx, mut writes) = mpsc::unbounded_channel::<(&'static str, &'static str, Written)>();
+    let writer = tokio::task::spawn_blocking(move || {
+        while let Some((section, key, value)) = writes.blocking_recv() {
+            if let Err(problem) = crate::settings::write(&config_path, section, key, &value) {
+                let _ = status_tx.send(Msg::Status(trf!(
+                    "the setting was not written: {problem}",
+                    "настройка не записана: {problem}"
+                )));
+            }
+        }
+    });
+    let mut typing_clock = tokio::time::interval(std::time::Duration::from_secs(2));
+    typing_clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let result = loop {
         flush_local_reads(&mut app, &shared.store);
         if let Err(e) = terminal.draw(|frame| view::draw(frame, &mut app, &mut pictures)) {
             break Err(e.to_string());
+        }
+        if first_frame {
+            first_frame = false;
+            // The first frame need not wait for checking the cache on disk.
+            // Give the current chat's most recent files the first slots.
+            if let Some(i) = app.selected {
+                prepare_media(&mut app.chats[i].lines, &shared);
+            }
+            for (i, chat) in app.chats.iter_mut().enumerate() {
+                if Some(i) != app.selected {
+                    prepare_media(&mut chat.lines, &shared);
+                }
+            }
+        }
+        for (url, path) in pictures.requests(&app) {
+            let tx = shared.tx.clone();
+            tokio::spawn(async move {
+                let result = tokio::task::spawn_blocking(move || thumbnail(&path)).await;
+                let _ = tx.send(match result {
+                    Ok(Some(image)) => Msg::Picture { url, image },
+                    _ => Msg::NoPreview(url),
+                });
+            });
+        }
+        // A scroll, modal close or history jump may just have revealed the newest line.
+        if let Some(index) = app.selected
+            && app.chats[index].unread > 0
+            && !app.areas.message_lines.is_empty()
+        {
+            for action in app.read_if_visible(index) {
+                tokio::spawn(perform(action, shared.clone()));
+            }
+            if app.chats[index].unread == 0 {
+                // Commit the frontier and repaint the badge before waiting for input.
+                continue;
+            }
         }
         // The chat open now, for the next start.
         let open = app.current().map(|c| format!("{}\t{}", c.account, c.jid));
@@ -754,7 +848,7 @@ pub async fn run(options: Options, configs: Vec<AccountConfig>) -> Result<(), St
         ) || app.typing_in.values().any(|t| !t.is_empty());
         let selected_before = app.selected;
         let actions = tokio::select! {
-            _ = tokio::time::sleep(std::time::Duration::from_secs(2)), if typing => app.typing_tick(now()),
+            _ = typing_clock.tick(), if typing => app.typing_tick(now()),
             _ = tokio::time::sleep_until(status.1 + STATUS_FADE), if fades => {
                 app.status.clear();
                 Vec::new()
@@ -783,6 +877,14 @@ pub async fn run(options: Options, configs: Vec<AccountConfig>) -> Result<(), St
                 let mut next = Some(msg);
                 let mut remaining = 64;
                 while let Some(msg) = next {
+                    if let Msg::Uploaded { source, cached: Some((_, path)), .. } = &msg
+                        && crate::audio::supported(source)
+                    {
+                        audio.send(crate::audio::Command::UseCache {
+                            source: source.clone(),
+                            cached: path.clone(),
+                        });
+                    }
                     match msg {
                         // An avatar: round, by the terminal if it shows pictures, else by
                         // omtalk in block characters, which know no transparency.
@@ -795,7 +897,8 @@ pub async fn run(options: Options, configs: Vec<AccountConfig>) -> Result<(), St
                                 pictures.insert(url, picker.new_resize_protocol(round));
                             }
                         }
-                        Msg::Picture { url, image } => drop(pictures.insert(url, picker.new_resize_protocol(image))),
+                        Msg::Picture { url, image } => pictures.insert(url, picker.new_resize_protocol(image)),
+                        Msg::NoPreview(url) => pictures.failed(url),
                         msg => apply(&mut app, msg, &shared),
                     }
                     remaining -= 1;
@@ -815,6 +918,15 @@ pub async fn run(options: Options, configs: Vec<AccountConfig>) -> Result<(), St
         }
 
         for action in actions {
+            if matches!(action, Action::PastePrimary | Action::PasteClipboard) {
+                let target = PasteTarget::capture(&app);
+                tokio::spawn(read_clipboard(
+                    matches!(action, Action::PastePrimary),
+                    target,
+                    shared.clone(),
+                ));
+                continue;
+            }
             if let Action::Upload { path, .. } = &action {
                 analyse_audio(&mut app, path, &shared);
             }
@@ -824,6 +936,11 @@ pub async fn run(options: Options, configs: Vec<AccountConfig>) -> Result<(), St
             }
             if action == Action::Quit {
                 break;
+            }
+            // Do not let a background close overtake an immediate reopen (or vice versa).
+            if matches!(action, Action::CloseChat { .. } | Action::ReopenChat { .. }) {
+                perform(action, shared.clone()).await;
+                continue;
             }
             if let Action::SetMuted { account, chat, muted } = &action {
                 // Write in action order, before quit or another toggle can overtake it.
@@ -860,15 +977,9 @@ pub async fn run(options: Options, configs: Vec<AccountConfig>) -> Result<(), St
                     }
                     _ => {}
                 }
-                let (path, tx) = (options.config_path.clone(), shared.tx.clone());
-                tokio::task::spawn_blocking(move || {
-                    if let Err(problem) = crate::settings::write(&path, section, key, &value) {
-                        let _ = tx.send(Msg::Status(trf!(
-                            "the setting was not written: {problem}",
-                            "настройка не записана: {problem}"
-                        )));
-                    }
-                });
+                if settings_tx.send((section, key, value)).is_err() {
+                    app.status = tr!("settings writer stopped", "запись настроек недоступна").into();
+                }
                 continue;
             }
             tokio::spawn(perform(action, shared.clone()));
@@ -877,10 +988,12 @@ pub async fn run(options: Options, configs: Vec<AccountConfig>) -> Result<(), St
             break Ok(());
         }
     };
+    drop(settings_tx);
     audio.send(crate::audio::Command::Quit);
     // Leave cleanly, or rooms keep showing us online for minutes (XEP-0198 parking).
     futures::future::join_all(shared.accounts.values().map(|(account, _)| account.stop())).await;
     drop(accounts);
+    writer.await.map_err(|e| e.to_string())?;
     result
 }
 
@@ -1037,6 +1150,8 @@ fn stored_lines(store: &Store, account: &BareJid, messages: Vec<StoredMessage>) 
                     line.author_ids.insert(format!("occupant:{id}"));
                 }
             }
+            line.rowid = message.rowid;
+            line.correction_id = message.correction_id;
             line.id = message.id;
             line.reply_to = message.reply_to;
             line.archive_id = message.archive_id;
@@ -1127,11 +1242,7 @@ fn apply(app: &mut App, msg: Msg, shared: &Shared) {
                 {
                     // /np is a standalone message. A reply or edit started while
                     // playerctl was running belongs to the user's draft.
-                    let replying = app.replying.take();
-                    let editing = app.editing.take();
-                    let actions = app.send_to(index, text);
-                    app.replying = replying;
-                    app.editing = editing;
+                    let actions = app.send_standalone(index, text);
                     for action in actions {
                         tokio::spawn(perform(action, shared.clone()));
                     }
@@ -1155,7 +1266,11 @@ fn apply(app: &mut App, msg: Msg, shared: &Shared) {
             }
             // The original may be outside the loaded page. An edit saved in the
             // history is still an edit: update the badge without appending or alerting.
-            if app.correct(&account, &message) || corrected_in_store {
+            let on_screen = app.correct(&account, &message);
+            if on_screen && let Some(text) = &message.text {
+                fetch_if_media(text, message.shared_file, shared);
+            }
+            if on_screen || corrected_in_store {
                 if let Some(index) = app
                     .chats
                     .iter()
@@ -1279,21 +1394,9 @@ fn apply(app: &mut App, msg: Msg, shared: &Shared) {
             if let MediaState::Ready(path) = &state {
                 analyse_audio(app, path, shared);
             }
-            // A picture is decoded aside: large ones take a moment.
-            if let MediaState::Ready(path) = &state
-                && (omtalk_media::Media::Plain { url: url.clone() }).is_image()
-            {
-                let (path, url, tx) = (path.clone(), url.clone(), shared.tx.clone());
-                tokio::task::spawn_blocking(move || {
-                    let reader = image::ImageReader::open(&path).and_then(|r| r.with_guessed_format());
-                    if let Ok(Ok(image)) = reader.map(|r| r.decode()) {
-                        let _ = tx.send(Msg::Picture { url, image });
-                    }
-                });
-            }
             app.media_done(&url, state);
         }
-        Msg::Picture { .. } => {}
+        Msg::Picture { .. } | Msg::NoPreview(_) => {}
         Msg::Status(text) => match app.active.clone().or_else(|| app.accounts.first().cloned()) {
             Some(account) => app.server_notice(&account, text, now()),
             None => app.status = text,
@@ -1304,6 +1407,7 @@ fn apply(app: &mut App, msg: Msg, shared: &Shared) {
             }
         }
         Msg::Delivery { account, id, state } => {
+            save_confirmed_edit(app, shared, &account, None, &id, &state);
             // Kept, so the ✓✓ is there after a restart too.
             if let Some(kept) = kept_delivery(&state) {
                 let _ = shared.store.set_delivery(&account, &id, &kept);
@@ -1316,14 +1420,28 @@ fn apply(app: &mut App, msg: Msg, shared: &Shared) {
             id,
             state,
         } => {
+            save_confirmed_edit(app, shared, &account, Some(&from), &id, &state);
             let kept = kept_delivery(&state);
             let read = state == Delivery::Read;
-            if let Some(chat) = app.delivery_from(&account, &from, &id, state)
-                && let Some(kept) = kept
-            {
-                let _ = shared.store.set_delivery_in(&account, &chat, &id, &kept);
-                if read {
-                    let _ = shared.store.set_read_up_to(&account, &chat, &id);
+            // The chat may be closed or the line outside the current window.
+            // SQLite checks the account, peer, outgoing direction and version.
+            let chat = app.delivery_from(&account, &from, &id, state).unwrap_or(from);
+            if let Some(kept) = kept {
+                let saved = shared
+                    .store
+                    .set_delivery_in(&account, &chat, &id, &kept)
+                    .and_then(|_| {
+                        if read {
+                            shared.store.set_read_up_to(&account, &chat, &id)
+                        } else {
+                            Ok(())
+                        }
+                    });
+                if let Err(e) = saved {
+                    app.status = trf!(
+                        "could not save receipt: {e}",
+                        "не удалось сохранить подтверждение: {e}"
+                    );
                 }
             }
         }
@@ -1392,16 +1510,82 @@ fn apply(app: &mut App, msg: Msg, shared: &Shared) {
                 tokio::spawn(perform(action, shared.clone()));
             }
         }
+        Msg::FetchedHistory {
+            opening,
+            account,
+            peer,
+            result,
+        } => {
+            let Some(index) = app
+                .chats
+                .iter()
+                .position(|c| c.opening == opening && c.account == account && c.jid == peer)
+            else {
+                return;
+            };
+            match result {
+                Ok(history) => {
+                    let failed = history.failed.len();
+                    for message in history.messages {
+                        let (at, corrected_in_store) = match try_keep(shared, &account, &message, false) {
+                            Ok(pair) => pair,
+                            Err(e) => {
+                                app.history_asked.remove(&(account.clone(), peer.clone()));
+                                app.notice(
+                                    Some(index),
+                                    trf!("could not save history: {e}", "история не сохранилась: {e}"),
+                                    now(),
+                                );
+                                break;
+                            }
+                        };
+                        apply(
+                            app,
+                            Msg::Incoming {
+                                account: account.clone(),
+                                message,
+                                at,
+                                corrected_in_store,
+                            },
+                            shared,
+                        );
+                    }
+                    if history.unreadable > 0 {
+                        app.notice(Some(index), unreadable_words(history.unreadable), now());
+                    }
+                    if failed > 0 {
+                        app.notice(
+                            Some(index),
+                            trf!(
+                                "could not process {failed} archived messages",
+                                "не обработано сообщений архива: {failed}"
+                            ),
+                            now(),
+                        );
+                    }
+                }
+                Err(problem) => {
+                    app.history_asked.remove(&(account, peer));
+                    app.notice(Some(index), problem, now());
+                }
+            }
+        }
         Msg::Restored {
+            opening,
             account,
             chat,
             mut lines,
         } => {
+            let Some(index) = app
+                .chats
+                .iter()
+                .position(|c| c.opening == opening && c.account == account && c.jid == chat)
+            else {
+                return;
+            };
             prepare_media(&mut lines, shared);
-            let index = app.chat(&account, &chat, ChatKind::Direct);
-            let newer = std::mem::take(&mut app.chats[index].lines);
-            app.chats[index].lines = lines;
-            app.chats[index].lines.extend(newer);
+            // Live messages may have arrived after opening, before SQLite replied.
+            app.older(&account, &chat, lines, None, false);
             refresh_unread_mention(app, &shared.store, index);
             refresh_readers(app, &shared.store, &account, &chat);
         }
@@ -1409,6 +1593,13 @@ fn apply(app: &mut App, msg: Msg, shared: &Shared) {
             Some(hash) => drop(app.avatars.insert(jid, hash)),
             None => drop(app.avatars.remove(&jid)),
         },
+        Msg::RemovedContact { account, jid } => {
+            app.contacts.remove(&(account.clone(), jid.clone()));
+            app.contact_names(&account, vec![(jid.clone(), None)]);
+            let _ = shared
+                .store
+                .keep(&format!("{KEPT_CONTACT_NAME}{account}/{jid}"), None);
+        }
         // Kept for the next start, which shows them before the roster comes.
         Msg::Names {
             account,
@@ -1466,24 +1657,126 @@ fn apply(app: &mut App, msg: Msg, shared: &Shared) {
             words,
             found,
         } => app.found(&account, &chat, &words, found),
-        Msg::Jumped {
+        Msg::PageError {
+            request,
+            opening,
             account,
             chat,
-            lines,
-            at,
+            reason,
         } => {
-            let mut lines = lines;
+            if let Some(c) = app
+                .chats
+                .iter_mut()
+                .find(|c| c.opening == opening && c.account == account && c.jid == chat)
+            {
+                match request {
+                    HistoryRequest::FirstUnread if c.unread_page == UnreadPage::Loading => {
+                        c.unread_page = UnreadPage::Failed
+                    }
+                    HistoryRequest::FirstUnread => return,
+                    HistoryRequest::Earlier => c.older_loading = false,
+                    HistoryRequest::Later => c.newer_loading = false,
+                    HistoryRequest::Search => (),
+                }
+                app.status = trf!("history: {reason}", "история: {reason}");
+            }
+        }
+        Msg::Jumped {
+            opening,
+            account,
+            chat,
+            mut lines,
+            at,
+            has_newer,
+            unread,
+        } => {
+            let Some(index) = app
+                .chats
+                .iter()
+                .position(|c| c.opening == opening && c.account == account && c.jid == chat)
+            else {
+                return;
+            };
+            if unread && app.chats[index].unread_page != UnreadPage::Loading {
+                // End or an explicit acknowledgement superseded the outstanding lookup.
+                return;
+            }
             prepare_media(&mut lines, shared);
             app.jumped(&account, &chat, lines, at);
+            let c = &mut app.chats[index];
+            c.unread_page = UnreadPage::Idle;
+            c.has_newer = has_newer;
+            if unread {
+                c.new_since = Some(at);
+            }
+            refresh_readers(app, &shared.store, &account, &chat);
+        }
+        Msg::Newer {
+            opening,
+            account,
+            chat,
+            mut lines,
+            after,
+            has_newer,
+        } => {
+            let Some(c) = app
+                .chats
+                .iter_mut()
+                .find(|c| c.opening == opening && c.account == account && c.jid == chat && c.has_newer)
+            else {
+                return;
+            };
+            if after.is_some()
+                && (!c.newer_loading || after != c.lines.iter().rev().find_map(|l| Some((l.at, l.rowid?))))
+            {
+                return;
+            }
+            prepare_media(&mut lines, shared);
+            c.newer_loading = false;
+            c.has_newer = has_newer;
+            if after.is_none() {
+                c.older_loading = false;
+                c.older_done = false;
+                c.older_before = None;
+                c.scroll = 0;
+                c.jump_to = None;
+                c.jump_rowid = None;
+                // Unconfirmed sends may not yet be present in SQLite.
+                lines.extend(c.lines.drain(..).filter(|l| {
+                    l.outgoing
+                        && matches!(
+                            l.delivery,
+                            Some(Delivery::Uploading(_) | Delivery::Sending | Delivery::Queued)
+                        )
+                }));
+                c.lines = lines;
+            } else {
+                c.jump_to = lines.first().map(|l| l.at);
+                c.jump_rowid = lines.first().and_then(|l| l.rowid);
+                c.lines.append(&mut lines);
+                if c.lines.len() > HISTORY * 2 {
+                    c.lines.drain(..c.lines.len() - HISTORY);
+                    c.older_done = false;
+                    c.older_before = None;
+                }
+            }
             refresh_readers(app, &shared.store, &account, &chat);
         }
         Msg::Older {
+            opening,
             account,
             chat,
             lines,
             before,
             done,
         } => {
+            if !app
+                .chats
+                .iter()
+                .any(|c| c.opening == opening && c.account == account && c.jid == chat && c.older_loading)
+            {
+                return;
+            }
             let mut lines = lines;
             prepare_media(&mut lines, shared);
             trace_scroll(
@@ -1557,20 +1850,36 @@ fn apply(app: &mut App, msg: Msg, shared: &Shared) {
                 chat.members = members;
             }
         }
-        Msg::Keys(rows) => {
-            if let Some(keys) = app.keys.as_mut() {
+        Msg::Keys {
+            token,
+            account,
+            peer,
+            rows,
+        } => {
+            if let Some(keys) = app
+                .keys
+                .as_mut()
+                .filter(|k| k.loading && k.token == token && k.account == account && k.peer == peer)
+            {
                 keys.loaded(rows);
             }
         }
         Msg::DevicesStale { account, jid } => {
-            if app
-                .current()
-                .is_some_and(|c| c.account == account && c.jid == jid)
-            {
-                tokio::spawn(perform(Action::Devices { account, jid }, shared.clone()));
+            if let Some(c) = app.current().filter(|c| c.account == account && c.jid == jid) {
+                tokio::spawn(perform(
+                    Action::Devices {
+                        opening: c.opening,
+                        account,
+                        jid,
+                    },
+                    shared.clone(),
+                ));
             }
         }
-        Msg::Paste(text) => {
+        Msg::Paste(target, text) => {
+            if PasteTarget::capture(app) != target {
+                return;
+            }
             for action in app.on_paste(&text) {
                 tokio::spawn(perform(action, shared.clone()));
             }
@@ -1581,8 +1890,42 @@ fn apply(app: &mut App, msg: Msg, shared: &Shared) {
             who,
             state,
         } => app.typing(&account, &chat, who, state, now()),
-        Msg::Uploaded { account, id, link } => app.uploaded(&account, &id, &link),
-        Msg::Offer(path) => {
+        Msg::Uploaded {
+            account,
+            id,
+            link,
+            source,
+            cached,
+        } => {
+            // Replace the local controls and the cache path in a single frame.
+            // Otherwise /play could switch to a different message during PUT.
+            app.uploaded(&account, &id, &link);
+            if let Some((url, path)) = cached {
+                if app.playback.path == source {
+                    app.playback.path = path.clone();
+                }
+                analyse_audio(app, &path, shared);
+                app.media_done(&url, MediaState::Ready(path));
+            } else {
+                fetch_if_media(&link, true, shared);
+            }
+        }
+        Msg::Offer(target, path) => {
+            if !target.allow_picture || PasteTarget::capture(app) != target {
+                // Only freshly generated clipboard files ever reach this branch.
+                if path
+                    .parent()
+                    .is_some_and(|dir| dir == shared.cache.join("pasted"))
+                {
+                    let _ = std::fs::remove_file(path);
+                }
+                app.status = tr!(
+                    "input changed, paste the picture again",
+                    "ввод изменился, вставьте картинку заново"
+                )
+                .into();
+                return;
+            }
             app.input = format!("/upload {}", path.display());
             app.cursor = app.input.chars().count();
             app.focus = crate::app::Focus::Input;
@@ -1644,8 +1987,18 @@ fn apply(app: &mut App, msg: Msg, shared: &Shared) {
             }
             app.own_resource.insert(account, resource);
         }
-        Msg::Listed { jid, node, listing } => {
-            if let Some(services) = app.services.as_mut().filter(|s| !s.room) {
+        Msg::Listed {
+            token,
+            account,
+            jid,
+            node,
+            listing,
+        } => {
+            if let Some(services) = app
+                .services
+                .as_mut()
+                .filter(|s| !s.room && s.accepts(&token, &account, &jid))
+            {
                 services.listed(&jid, &node, listing);
             }
         }
@@ -1664,8 +2017,7 @@ fn apply(app: &mut App, msg: Msg, shared: &Shared) {
                 .and_then(|c| c.topic.clone());
             if let Some(services) = app.services.as_mut().filter(|s| {
                 s.room
-                    && s.room_request.as_deref() == Some(&token)
-                    && s.account == account
+                    && s.accepts(&token, &account, &s.jid)
                     && s.jid == room
                     && s.node.as_deref() == Some(&node)
             }) {
@@ -1693,11 +2045,23 @@ fn apply(app: &mut App, msg: Msg, shared: &Shared) {
                         }
                     }
                 }
+                app.input_epoch = app.input_epoch.wrapping_add(1);
                 services.stepped(room.into(), title, step);
             }
         }
-        Msg::Stepped { jid, title, step } => {
-            if let Some(services) = app.services.as_mut().filter(|s| !s.room) {
+        Msg::Stepped {
+            token,
+            account,
+            jid,
+            title,
+            step,
+        } => {
+            if let Some(services) = app
+                .services
+                .as_mut()
+                .filter(|s| !s.room && s.accepts(&token, &account, &jid))
+            {
+                app.input_epoch = app.input_epoch.wrapping_add(1);
                 services.stepped(jid, title, step);
             }
         }
@@ -1707,8 +2071,22 @@ fn apply(app: &mut App, msg: Msg, shared: &Shared) {
             chat: Some(chat),
             text,
         } => {
-            let index = app.chat(&account, &chat, ChatKind::Direct);
-            app.notice(Some(index), text, now());
+            if let Some(index) = app
+                .chats
+                .iter()
+                .position(|c| c.account == account && c.jid == chat)
+            {
+                app.notice(Some(index), text, now());
+            } else if shared
+                .store
+                .closed_chats(&account)
+                .is_ok_and(|closed| closed.contains(&chat))
+            {
+                app.server_notice(&account, format!("{chat} · {text}"), now());
+            } else {
+                let index = app.chat(&account, &chat, ChatKind::Direct);
+                app.notice(Some(index), text, now());
+            }
         }
         Msg::Notice {
             account,
@@ -1722,9 +2100,19 @@ fn apply(app: &mut App, msg: Msg, shared: &Shared) {
             }
             app.connection.insert(account, state);
         }
-        Msg::Devices { account, jid, rows } => {
-            let index = app.chat(&account, &jid, ChatKind::Direct);
-            app.chats[index].devices = Some(rows);
+        Msg::Devices {
+            opening,
+            account,
+            jid,
+            rows,
+        } => {
+            if let Some(chat) = app
+                .chats
+                .iter_mut()
+                .find(|c| c.opening == opening && c.account == account && c.jid == jid)
+            {
+                chat.devices = Some(rows);
+            }
         }
         Msg::Chats { account, peers } => {
             let closed = shared.store.closed_chats(&account).unwrap_or_default();
@@ -1781,7 +2169,9 @@ fn apply(app: &mut App, msg: Msg, shared: &Shared) {
                 .iter()
                 .position(|c| c.account == account && c.jid == room)
             {
-                app.remove_chat(index);
+                for action in app.remove_chat(index) {
+                    tokio::spawn(perform(action, shared.clone()));
+                }
             }
         }
 
@@ -1851,6 +2241,7 @@ fn apply(app: &mut App, msg: Msg, shared: &Shared) {
 
 /// Account events, in order: protocol upkeep, decryption, history.
 async fn pump(mut events: mpsc::UnboundedReceiver<AccountEvent>, shared: Shared) {
+    let mut startups: HashMap<BareJid, tokio::task::JoinHandle<()>> = HashMap::new();
     while let Some(AccountEvent { account, event }) = events.recv().await {
         let Some((xmpp, omemo)) = shared.accounts.get(&account).cloned() else {
             continue;
@@ -1865,7 +2256,10 @@ async fn pump(mut events: mpsc::UnboundedReceiver<AccountEvent>, shared: Shared)
         }
         match &event {
             Event::Online { resumed, jid } => {
-                // Clear the nickname cache before catch-up or room entry can use it.
+                if !resumed && let Some(previous) = startups.remove(&account) {
+                    previous.abort();
+                }
+                // Reset the live archive gate and nickname cache before catch-up or room entry.
                 if let Err(e) = omemo.handle(&event).await {
                     tell(Msg::Notice {
                         account: account.clone(),
@@ -1891,12 +2285,13 @@ async fn pump(mut events: mpsc::UnboundedReceiver<AccountEvent>, shared: Shared)
                     },
                 });
                 if !resumed {
-                    tokio::spawn(come_online(
+                    let task = tokio::spawn(come_online(
                         account.clone(),
                         xmpp.clone(),
                         omemo.clone(),
                         shared.clone(),
                     ));
+                    startups.insert(account.clone(), task);
                 } else {
                     // A stream resumed after a while: a room may have let one go meanwhile.
                     tokio::spawn(still_in_rooms(
@@ -2022,7 +2417,7 @@ async fn pump(mut events: mpsc::UnboundedReceiver<AccountEvent>, shared: Shared)
                     });
                 }
                 if let Some(receipt) = receipts::answer(&account, message) {
-                    let _ = xmpp.send(receipt).await;
+                    xmpp.queue_receipt(receipt);
                 }
             }
             Event::Pep {
@@ -2049,16 +2444,22 @@ async fn pump(mut events: mpsc::UnboundedReceiver<AccountEvent>, shared: Shared)
                     });
                 }
             }
-            // A contact renamed (or added) by one of the account's clients.
-            // One removed has no name there any more.
-            Event::Roster(contacts) => tell(Msg::Names {
-                account: account.clone(),
-                names: contacts
-                    .iter()
-                    .map(|c| (c.jid.clone(), c.name.clone().filter(|_| !c.removed)))
-                    .collect(),
-                whole: false,
-            }),
+            Event::Roster(contacts) => {
+                for contact in contacts {
+                    if contact.removed {
+                        tell(Msg::RemovedContact {
+                            account: account.clone(),
+                            jid: contact.jid.clone(),
+                        });
+                    } else {
+                        tell(Msg::Names {
+                            account: account.clone(),
+                            names: vec![(contact.jid.clone(), contact.name.clone())],
+                            whole: false,
+                        });
+                    }
+                }
+            }
             Event::Pep {
                 from, node, items, ..
             } if node == avatar::METADATA => match avatar::metadata_of(items) {
@@ -2116,9 +2517,11 @@ async fn pump(mut events: mpsc::UnboundedReceiver<AccountEvent>, shared: Shared)
             }
             _ => {}
         }
-        match omemo.handle(&event).await {
-            Ok(Some(message)) => deliver(&shared, &account, message),
-            Ok(None) => {}
+        match omemo
+            .handle_with(&event, |message| try_deliver(&shared, &account, message.clone()))
+            .await
+        {
+            Ok(_) => {}
             Err(e) => tell(Msg::Notice {
                 account: account.clone(),
                 chat: None,
@@ -2128,81 +2531,99 @@ async fn pump(mut events: mpsc::UnboundedReceiver<AccountEvent>, shared: Shared)
     }
 }
 
-/// Saves a message to the history and shows it.
-fn deliver(shared: &Shared, account: &BareJid, message: Incoming) {
-    let (at, corrected_in_store) = keep(shared, account, &message);
+/// Keep the decrypted message before allowing its archive cursor to advance.
+/// Even on a write error, show this copy and let the caller report the failure.
+fn try_deliver(
+    shared: &Shared,
+    account: &BareJid,
+    message: Incoming,
+) -> Result<(), omtalk_omemo::PersistError> {
+    let saved = try_keep(shared, account, &message, true);
+    let (at, corrected_in_store) = saved
+        .as_ref()
+        .copied()
+        .unwrap_or_else(|_| (message.at.unwrap_or_else(now), false));
     let _ = shared.tx.send(Msg::Incoming {
         account: account.clone(),
         message,
         at,
         corrected_in_store,
     });
+    saved
+        .map(|_| ())
+        .map_err(|e| omtalk_omemo::PersistError(e.to_string()))
 }
 
-/// Returns the timestamp and whether the history updated an existing message.
+#[cfg(test)]
+fn deliver(shared: &Shared, account: &BareJid, message: Incoming) {
+    try_deliver(shared, account, message).unwrap();
+}
+
+#[cfg(test)]
 fn keep(shared: &Shared, account: &BareJid, message: &Incoming) -> (i64, bool) {
+    try_keep(shared, account, message, true).unwrap()
+}
+
+/// Historical pages opened by hand do not count as new activity.
+fn try_keep(
+    shared: &Shared,
+    account: &BareJid,
+    message: &Incoming,
+    activity: bool,
+) -> Result<(i64, bool), omtalk_store::Error> {
     let at = message.at.unwrap_or_else(now);
+    let outgoing = message.direction == Direction::Outgoing;
     if message.nick.is_some()
         && let (Some(message_id), Some(occupant_id)) = (&message.archive_id, &message.occupant_id)
     {
         let key = crate::readers::author_key(account, &message.peer, message_id);
-        let _ = shared.store.keep(&key, Some(occupant_id));
+        shared.store.keep(&key, Some(occupant_id))?;
     }
-    if let (Some(id), Some(archive_id)) = (&message.id, &message.archive_id) {
-        let _ = shared.store.set_archive_id(
-            account,
-            &message.peer,
-            id,
-            message.direction == Direction::Outgoing,
-            archive_id,
-        );
-    }
-    // The device wrote: when, for the keys window ("писало вчера 14:05").
-    if let Some(device) = message.device
-        && message.text.is_some()
-    {
-        let _ = shared.store.device_seen(account, &message.sender, device, at);
-    }
-    // A correction goes into the message it corrects; only one whose original is not
-    // here is kept as a message of its own.
-    let corrected = match (&message.replaces, &message.text) {
-        (Some(id), Some(text)) => shared
-            .store
-            .correct_message_from(
-                account,
-                &message.peer,
-                id,
-                message.direction == Direction::Outgoing,
-                message.nick.as_deref(),
-                text,
-            )
-            .unwrap_or(false),
-        _ => false,
+    let Some(text) = &message.text else {
+        if outgoing && let (Some(id), Some(archive_id)) = (&message.id, &message.archive_id) {
+            shared
+                .store
+                .set_archive_id(account, &message.peer, id, true, archive_id)?;
+        }
+        return Ok((at, false));
     };
-    if let Some(text) = message.text.as_ref().filter(|_| !corrected) {
-        let _ = shared.store.save_message(
-            account,
-            &StoredMessage {
-                chat: message.peer.clone(),
-                sender: message.sender.clone(),
-                nick: message.nick.clone(),
-                outgoing: message.direction == Direction::Outgoing,
-                encrypted: message.encrypted,
-                body: text.clone(),
-                at,
-                id: message.id.clone(),
-                shared_file: message.shared_file,
-                reply_to: message.reply_to.clone(),
-                archive_id: message.archive_id.clone(),
-                untrusted: message.untrusted,
-                edited: false,
-                // One's own, come back from the room: it got there.
-                delivery: (message.direction == Direction::Outgoing && message.nick.is_some())
-                    .then_some(omtalk_store::Delivery::Sent),
-            },
-        );
+    if let Some(device) = message.device {
+        shared.store.device_seen(account, &message.sender, device, at)?;
     }
-    (at, corrected)
+    let stored = StoredMessage {
+        rowid: None,
+        correction_id: None,
+        chat: message.peer.clone(),
+        sender: message.sender.clone(),
+        nick: message.nick.clone(),
+        outgoing,
+        encrypted: message.encrypted,
+        body: text.clone(),
+        at,
+        id: message.id.clone(),
+        shared_file: message.shared_file,
+        reply_to: message.reply_to.clone(),
+        archive_id: message.archive_id.clone(),
+        untrusted: message.untrusted,
+        edited: false,
+        delivery: (outgoing && message.nick.is_some()).then_some(omtalk_store::Delivery::Sent),
+    };
+    if let Some(id) = &message.replaces
+        && shared.store.correct_message_metadata(account, id, &stored)?
+    {
+        return Ok((at, true));
+    }
+    shared.store.save_history(account, &stored, activity)?;
+    Ok((at, false))
+}
+
+fn archive_failures(caught: &omtalk_omemo::CatchUp) -> Option<String> {
+    let (_, first) = caught.failed.first()?;
+    let count = caught.failed.len();
+    Some(trf!(
+        "archive: could not decrypt {count} messages. First error: {first}",
+        "архив: не удалось расшифровать сообщений: {count}. Первая ошибка: {first}"
+    ))
 }
 
 /// Asks each room entered whether one is still in it (XEP-0410), and enters again the
@@ -2300,7 +2721,7 @@ fn restore_local_unread(app: &mut App, store: &Store, account: &BareJid) {
     for index in 0..app.chats.len() {
         let chat = &mut app.chats[index];
         if &chat.account == account
-            && let Ok(Some(unread)) = store.unread_after_mark(account, &chat.jid, None)
+            && let Ok(Some(unread)) = store.restored_unread(account, &chat.jid)
             && unread != chat.unread
         {
             chat.set_unread(unread);
@@ -2431,10 +2852,11 @@ async fn come_online_messages(account: BareJid, xmpp: Account, omemo: Arc<Omemo>
     // Shown and kept page by page, as they are read.
     let mut got = 0;
     let caught = omemo
-        .catch_up_each(
+        .catch_up_archive(
+            None,
             |message| {
                 got += usize::from(message.text.is_some());
-                deliver(&shared, &account, message);
+                try_deliver(&shared, &account, message)
             },
             // Read or received while this client was closed: as if it had been open.
             |mark, from| {
@@ -2449,10 +2871,18 @@ async fn come_online_messages(account: BareJid, xmpp: Account, omemo: Arc<Omemo>
                     state,
                 });
             },
+            |_| {},
         )
         .await;
     match caught {
         Ok(caught) => {
+            if let Some(text) = archive_failures(&caught) {
+                tell(Msg::Notice {
+                    account: account.clone(),
+                    chat: None,
+                    text,
+                });
+            }
             if got > 0 || caught.unreadable > 0 {
                 let unreadable = match caught.unreadable {
                     0 => String::new(),
@@ -2549,11 +2979,17 @@ async fn come_online_rooms(account: &BareJid, xmpp: &Account, omemo: &Omemo, sha
 #[derive(Default)]
 struct Entry<'a> {
     nick: Option<String>,
-    /// Entered by the user just now: the room opens. Rooms entered again on start do not
-    /// take the view.
-    open: bool,
+    mode: EntryMode<'a>,
     /// The account's bookmarks, if read already; `None` reads them.
     bookmarks: Option<&'a [omtalk_xmpp::bookmarks::Bookmark]>,
+}
+
+#[derive(Default)]
+enum EntryMode<'a> {
+    #[default]
+    Background,
+    Open,
+    Create(Option<&'a str>),
 }
 
 async fn join(
@@ -2566,10 +3002,27 @@ async fn join(
 ) {
     let Entry {
         nick,
-        open,
+        mode,
         bookmarks,
     } = entry;
+    let open = !matches!(mode, EntryMode::Background);
     let tell = |msg| drop(shared.tx.send(msg));
+    let exists = || {
+        trf!(
+            "room {room} already exists. To enter it, use /join {room}",
+            "комната {room} уже существует. Для входа используйте /join {room}"
+        )
+    };
+    // Avoid even entering an existing room if the service advertises it. Discovery
+    // can fail or race another creator, so only status 201 permits configuration.
+    if matches!(mode, EntryMode::Create(_)) && (xmpp.in_room(&room) || xmpp.room_info(&room).await.is_ok()) {
+        tell(Msg::Notice {
+            account: account.clone(),
+            chat: None,
+            text: exists(),
+        });
+        return;
+    }
     // The nick: as asked, else the one the account's other clients use in this room (its
     // bookmark, so they all count as one occupant), else the last one used here, else,
     // as Gajim has it, the name one gave oneself (XEP-0172), else the address's name part.
@@ -2596,10 +3049,40 @@ async fn join(
         }
         .unwrap_or_else(|| account.node().map(|n| n.to_string()).unwrap_or_default()),
     };
-    match xmpp.join(&room, &nick).await {
+    match xmpp.join_with_outcome(&room, &nick).await {
         // Kept under the nick asked for (a gateway gives its own again); shown under the
         // one the room gave, which its messages come back under.
-        Ok(given) => {
+        Ok(muc::Joined { nick: given, created }) => {
+            if let EntryMode::Create(name) = mode {
+                let setup = if created {
+                    xmpp.make_private_named(&room, name).await.map_err(|e| {
+                        trf!(
+                            "could not configure {room}: {}",
+                            "не удалось настроить {room}: {}",
+                            service_error(&e)
+                        )
+                    })
+                } else {
+                    Err(exists())
+                };
+                if let Err(text) = setup {
+                    tell(Msg::Notice {
+                        account: account.clone(),
+                        chat: None,
+                        text,
+                    });
+                    let _ = xmpp.leave(&room, &given).await;
+                    tell(Msg::Left {
+                        account: account.clone(),
+                        room,
+                    });
+                    return;
+                }
+                tell(Msg::Log {
+                    account: account.clone(),
+                    text: trf!("room {room} created", "создана комната {room}"),
+                });
+            }
             let _ = shared.store.remember_room(account, &room, &nick);
             // Entered by hand: a room closed here before is open again.
             if open {
@@ -2648,8 +3131,8 @@ async fn join(
                 .unwrap_or_else(|| room.to_string());
             let mut read = 0;
             let caught = omemo
-                .catch_up_room_with_readers(
-                    &room,
+                .catch_up_archive(
+                    Some(&room),
                     |message| {
                         read += 1;
                         if read % 100 == 0 {
@@ -2658,8 +3141,9 @@ async fn join(
                                 "{name}: из архива {read}…"
                             )));
                         }
-                        deliver(shared, account, message);
+                        try_deliver(shared, account, message)
                     },
+                    |_, _| {},
                     |marks| {
                         tell(Msg::RoomReads {
                             account: account.clone(),
@@ -2678,6 +3162,13 @@ async fn join(
             }
             match caught {
                 Ok(caught) => {
+                    if let Some(text) = archive_failures(&caught) {
+                        tell(Msg::Notice {
+                            account: account.clone(),
+                            chat: Some(room.clone()),
+                            text,
+                        });
+                    }
                     if caught.position_lost {
                         tell(Msg::Notice {
                             account: account.clone(),
@@ -2722,6 +3213,22 @@ async fn join(
     }
 }
 
+fn refusal_notice(result: Result<(), omtalk_xmpp::Error>) -> String {
+    match result {
+        Ok(()) => tr!("subscription refusal sent", "отказ в подписке отправлен").into(),
+        Err(omtalk_xmpp::Error::Queued) => tr!(
+            "the subscription refusal is queued until reconnection",
+            "отказ в подписке ожидает восстановления связи"
+        )
+        .into(),
+        Err(e) => trf!(
+            "subscription refusal not confirmed: {}",
+            "отправка отказа в подписке не подтверждена: {}",
+            service_error(&e)
+        ),
+    }
+}
+
 /// Why a room did not let us in, in words.
 fn refusal(error: &omtalk_xmpp::Error) -> String {
     use omtalk_xmpp::stanza_error::DefinedCondition as C;
@@ -2743,93 +3250,75 @@ fn refusal(error: &omtalk_xmpp::Error) -> String {
     }
 }
 
-/// Puts the file up on the account's upload service, sealed if `encrypted`, and gives
-/// the link to share. The progress goes to the file's line as it moves.
-async fn upload(
-    xmpp: &Account,
-    shared: &Shared,
-    account: &BareJid,
-    path: &std::path::Path,
-    encrypted: bool,
-    id: &str,
-) -> Result<String, String> {
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "file".into());
-    let data = tokio::fs::read(path)
-        .await
-        .map_err(|e| format!("{}: {e}", path.display()))?;
-    let service = xmpp
-        .upload_service()
-        .await
-        .map_err(|e| e.to_string())?
-        .ok_or(tr!("the server takes no files", "сервер не принимает файлы"))?;
-    let (body, secret) = if encrypted {
-        let sealed = omtalk_media::encrypt(&data);
-        (sealed.data, Some((sealed.iv, sealed.key)))
-    } else {
-        (data, None)
-    };
-    if let Some(max) = service.max_size
-        && body.len() as u64 > max
-    {
-        return Err(trf!(
-            "the file is larger than the server takes ({} MB)",
-            "файл больше, чем принимает сервер ({} МБ)",
-            max / 1024 / 1024
-        ));
-    }
-    let content_type = content_type(&name);
-    let slot = xmpp
-        .upload_slot(&service.jid, &name, body.len() as u64, content_type)
+/// XEP-0249 invitations alone suffice for open rooms. In a members-only room,
+/// check the room's affiliations, not the sender's roster. A failed lookup is
+/// never evidence that the invitee has no affiliation.
+async fn invite(xmpp: &Account, room: &BareJid, jid: &BareJid) -> Result<(), String> {
+    use omtalk_xmpp::Affiliation::{Admin, Member, Outcast, Owner};
+    let info = xmpp
+        .disco_info(&room.clone().into(), None)
         .await
         .map_err(|e| service_error(&e))?;
-    let (tx, account, id) = (shared.tx.clone(), account.clone(), id.to_owned());
-    let last = std::sync::atomic::AtomicU8::new(0);
-    omtalk_media::upload(
-        &slot.put,
-        &slot.headers,
-        body,
-        content_type,
-        move |sent, total| {
-            let percent = (sent * 100 / total.max(1)) as u8;
-            // Only when the number changes: a hundred redraws at most.
-            if last.swap(percent, std::sync::atomic::Ordering::Relaxed) != percent {
-                let _ = tx.send(Msg::Delivery {
-                    account: account.clone(),
-                    id: id.clone(),
-                    state: Delivery::Uploading(percent),
-                });
+    let private = info.features.contains("muc_membersonly");
+    if !private && !info.features.contains("muc_open") {
+        return Err(tr!(
+            "the room did not say whether membership is required",
+            "комната не сообщила, требуется ли членство"
+        )
+        .into());
+    }
+    let banned = || {
+        tr!(
+            "this user is banned. Review the ban in /room",
+            "у этого пользователя бан. Проверьте запрет в /room"
+        )
+        .to_owned()
+    };
+    let mut granted = false;
+    if private {
+        let (owners, admins, members, bans) = tokio::join!(
+            xmpp.affiliated(room, Owner),
+            xmpp.affiliated(room, Admin),
+            xmpp.affiliated(room, Member),
+            xmpp.affiliated(room, Outcast),
+        );
+        if bans.as_ref().is_ok_and(|list| list.contains(jid)) {
+            return Err(banned());
+        }
+        let groups = [owners, admins, members];
+        if !groups
+            .iter()
+            .any(|group| group.as_ref().is_ok_and(|list| list.contains(jid)))
+        {
+            // Access to one list suffices to recognise an existing member. Only
+            // complete answers from every list justify changing an affiliation.
+            for group in groups.iter().chain([&bans]) {
+                group.as_ref().map_err(service_error)?;
             }
-        },
-    )
-    .await
-    .map_err(|e| e.to_string())?;
-    Ok(match secret {
-        Some((iv, key)) => omtalk_media::aesgcm_link(&slot.get, &iv, &key),
-        None => slot.get,
-    })
-}
-
-/// The type to name a file by, from its extension, for the few that matter.
-fn content_type(name: &str) -> Option<&'static str> {
-    let extension = name.rsplit_once('.')?.1.to_ascii_lowercase();
-    Some(match extension.as_str() {
-        "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
-        "gif" => "image/gif",
-        "webp" => "image/webp",
-        "pdf" => "application/pdf",
-        "txt" => "text/plain",
-        "mp4" => "video/mp4",
-        "ogg" | "opus" => "audio/ogg",
-        "mp3" => "audio/mpeg",
-        "wav" | "wave" => "audio/wav",
-        "flac" => "audio/flac",
-        "aac" => "audio/aac",
-        "m4a" => "audio/mp4",
-        _ => return None,
+            xmpp.set_affiliation(room, jid, Member)
+                .await
+                .map_err(|e| service_error(&e))?;
+            granted = true;
+        }
+    } else if xmpp
+        .affiliated(room, Outcast)
+        .await
+        .is_ok_and(|list| list.contains(jid))
+    {
+        // Ordinary occupants of an open room may not see this list. Direct
+        // invitations are still possible and never change access rights.
+        return Err(banned());
+    }
+    xmpp.invite(room, jid).await.map_err(|e| {
+        let reason = service_error(&e);
+        if granted {
+            trf!(
+                "membership granted, invitation not confirmed: {reason}",
+                "членство предоставлено, отправка приглашения не подтверждена: {reason}"
+            )
+        } else {
+            reason
+        }
     })
 }
 
@@ -2859,7 +3348,7 @@ async fn key_rows(
     peer: Option<&BareJid>,
 ) -> Result<Vec<crate::keys::KeyRow>, String> {
     let mut rows = Vec::new();
-    for owner in peer.into_iter().chain([account]) {
+    for owner in peer.filter(|peer| *peer != account).into_iter().chain([account]) {
         let devices = omemo.devices(owner).await.map_err(|e| e.to_string())?;
         let seen = store.devices_seen(account, owner).unwrap_or_default();
         rows.extend(devices.into_iter().map(|d| crate::keys::KeyRow {
@@ -3001,8 +3490,29 @@ fn service_error(error: &omtalk_xmpp::Error) -> String {
     }
 }
 
-fn action_is_primary(action: &Action) -> bool {
-    matches!(action, Action::PastePrimary)
+fn report_omemo(tell: impl Fn(Msg), account: &BareJid, to: &BareJid, report: omtalk_omemo::SendReport) {
+    let notice = |text| {
+        tell(Msg::Notice {
+            account: account.clone(),
+            chat: Some(to.clone()),
+            text,
+        })
+    };
+    for (jid, device, e) in report.failed {
+        notice(trf!(
+            "device {device} of {jid} will not be able to read it: {e}",
+            "устройство {device} у {jid} не сможет прочитать: {e}"
+        ));
+    }
+    for (jid, device) in report.untrusted {
+        notice(trf!(
+            "device {device} of {jid} is not verified and gets nothing (/keys)",
+            "устройство {device} у {jid} не проверено, ему не шифруется (/keys)"
+        ));
+    }
+    for jid in report.without_omemo {
+        notice(trf!("{jid} has no OMEMO", "у {jid} нет OMEMO"));
+    }
 }
 
 async fn perform(action: Action, shared: Shared) {
@@ -3063,7 +3573,7 @@ async fn perform(action: Action, shared: Shared) {
             if encrypted {
                 // This device's room echo has no decryptable body. Keep its known text
                 // before sending, so that echo can attach the room id even before ACK.
-                if room {
+                if room && replace.is_none() {
                     save_own(
                         &shared,
                         &account,
@@ -3079,13 +3589,13 @@ async fn perform(action: Action, shared: Shared) {
                         },
                     );
                 }
-                let sent = if room {
-                    omemo.send_group_with(&to, &text, &id, extra).await
-                } else {
-                    omemo.send_with(&to, &text, &id, extra).await
-                };
+                let sent = omemo
+                    .send_reporting(&to, room, &text, &id, extra, |report| {
+                        report_omemo(tell, &account, &to, report)
+                    })
+                    .await;
                 match sent {
-                    Ok(report) => {
+                    Ok(()) => {
                         save_own(
                             &shared,
                             &account,
@@ -3105,33 +3615,6 @@ async fn perform(action: Action, shared: Shared) {
                             account: account.clone(),
                             chat: to.clone(),
                         });
-                        for (jid, device, e) in report.failed {
-                            tell(Msg::Notice {
-                                account: account.clone(),
-                                chat: Some(to.clone()),
-                                text: trf!(
-                                    "device {device} of {jid} will not be able to read it: {e}",
-                                    "устройство {device} у {jid} не сможет прочитать: {e}"
-                                ),
-                            });
-                        }
-                        for (jid, device) in report.untrusted {
-                            tell(Msg::Notice {
-                                account: account.clone(),
-                                chat: Some(to.clone()),
-                                text: trf!(
-                                    "device {device} of {jid} is not verified and gets nothing (/keys)",
-                                    "устройство {device} у {jid} не проверено, ему не шифруется (/keys)"
-                                ),
-                            });
-                        }
-                        for jid in report.without_omemo {
-                            tell(Msg::Notice {
-                                account: account.clone(),
-                                chat: Some(to.clone()),
-                                text: trf!("{jid} has no OMEMO", "у {jid} нет OMEMO"),
-                            });
-                        }
                     }
                     // Encrypted and queued: it goes when the connection is back.
                     Err(omtalk_omemo::Error::Xmpp(omtalk_xmpp::Error::Queued)) => {
@@ -3259,73 +3742,81 @@ async fn perform(action: Action, shared: Shared) {
             }
         }
         Action::Older {
+            opening,
             account,
             chat,
             room,
             have,
+            anchor,
             before,
         } => {
-            // From the store first: what this device read, decrypted. Then the archive,
-            // what is kept going into the store and coming from there in order.
-            let page = |have| {
-                let mut lines = stored_lines(
-                    &shared.store,
-                    &account,
-                    shared
-                        .store
-                        .older_messages(&account, &chat, have, OLDER_PAGE)
-                        .unwrap_or_default(),
-                );
+            let failed = |reason: String| {
+                tell(Msg::PageError {
+                    request: HistoryRequest::Earlier,
+                    opening,
+                    account: account.clone(),
+                    chat: chat.clone(),
+                    reason,
+                })
+            };
+            // An absolute key survives live insertions while this request is in flight.
+            // Offset is only needed when the whole window consists of unsaved live lines.
+            let page = || -> Result<Vec<Line>, omtalk_store::Error> {
+                let messages = match anchor {
+                    Some(key) => shared.store.messages_before(&account, &chat, key, OLDER_PAGE)?,
+                    None => shared.store.older_messages(&account, &chat, have, OLDER_PAGE)?,
+                };
+                let mut lines = stored_lines(&shared.store, &account, messages);
                 with_reactions(&shared.store, &account, &chat, room, &mut lines);
-                lines
+                Ok(lines)
             };
-            let lines = page(have);
-            if !lines.is_empty() {
-                tell(Msg::Older {
-                    account,
-                    chat,
-                    lines,
-                    before: None,
-                    done: false,
-                });
-                return;
-            }
-            let Some((_, omemo)) = get(&account) else { return };
-            let (before, done) = match omemo
-                .history_before(&chat, room, before.as_deref().unwrap_or_default(), OLDER_PAGE)
-                .await
+            let mut lines = match page() {
+                Ok(lines) => lines,
+                Err(e) => return failed(e.to_string()),
+            };
+            let mut oldest = None;
+            let mut done = false;
+            if lines.is_empty()
+                && let Some((_, omemo)) = get(&account)
             {
-                Ok((caught, oldest, complete)) => {
-                    for message in caught.messages.iter().filter(|m| m.text.is_some()) {
-                        keep(&shared, &account, message);
+                let (caught, cursor, complete) = match omemo
+                    .history_before(&chat, room, before.as_deref().unwrap_or_default(), OLDER_PAGE)
+                    .await
+                {
+                    Ok(page) => page,
+                    Err(e) => return failed(e.to_string()),
+                };
+                for message in &caught.messages {
+                    if let Err(e) = try_keep(&shared, &account, message, false) {
+                        return failed(e.to_string());
                     }
-                    if !caught.room_reads.is_empty() {
-                        tell(Msg::RoomReads {
-                            account: account.clone(),
-                            marks: caught.room_reads,
-                            archived: true,
-                            received: now(),
-                        });
-                    }
-                    // Said in the status line: a notice would go to the bottom, far from
-                    // the old messages it is about.
-                    if caught.unreadable > 0 {
-                        tell(Msg::Status(unreadable_words(caught.unreadable)));
-                    }
-                    (oldest, complete)
                 }
-                Err(e) => {
-                    tell(Msg::Status(trf!("older history: {e}", "старая история: {e}")));
-                    (None, false)
+                if let Some(text) = archive_failures(&caught) {
+                    tell(Msg::Status(text));
+                } else if caught.unreadable > 0 {
+                    tell(Msg::Status(unreadable_words(caught.unreadable)));
                 }
-            };
-            let lines = page(have);
-            let done = done && lines.is_empty();
+                if !caught.room_reads.is_empty() {
+                    tell(Msg::RoomReads {
+                        account: account.clone(),
+                        marks: caught.room_reads,
+                        archived: true,
+                        received: now(),
+                    });
+                }
+                lines = match page() {
+                    Ok(lines) => lines,
+                    Err(e) => return failed(e.to_string()),
+                };
+                oldest = cursor;
+                done = complete && lines.is_empty();
+            }
             tell(Msg::Older {
+                opening,
                 account,
                 chat,
                 lines,
-                before,
+                before: oldest,
                 done,
             });
         }
@@ -3333,9 +3824,13 @@ async fn perform(action: Action, shared: Shared) {
             let found = shared
                 .store
                 .search(&account, &chat, &words, SEARCH_LIMIT)
-                .unwrap_or_default()
+                .unwrap_or_else(|e| {
+                    tell(Msg::Status(trf!("search: {e}", "поиск: {e}")));
+                    Vec::new()
+                })
                 .into_iter()
                 .map(|m| crate::app::Found {
+                    rowid: m.rowid,
                     at: m.at,
                     who: match (&m.nick, m.outgoing) {
                         (Some(nick), _) => nick.clone(),
@@ -3353,25 +3848,97 @@ async fn perform(action: Action, shared: Shared) {
             });
         }
         Action::Jump {
+            opening,
             account,
             chat,
             room,
             at,
+            rowid,
+            unread,
         } => {
-            let mut lines = stored_lines(
-                &shared.store,
-                &account,
-                shared
-                    .store
-                    .messages_since(&account, &chat, at, JUMP_LIMIT)
-                    .unwrap_or_default(),
-            );
+            let start = match unread {
+                Some(n) => shared.store.unread_start(&account, &chat, n),
+                None => Ok(None),
+            };
+            let page = start.and_then(|key| {
+                shared.store.messages_from(
+                    &account,
+                    &chat,
+                    key.unwrap_or((at, rowid.unwrap_or(i64::MIN))),
+                    JUMP_LIMIT + 1,
+                )
+            });
+            let mut messages = match page {
+                Ok(messages) => messages,
+                Err(e) => {
+                    return tell(Msg::PageError {
+                        request: if unread.is_some() {
+                            HistoryRequest::FirstUnread
+                        } else {
+                            HistoryRequest::Search
+                        },
+                        opening,
+                        account,
+                        chat,
+                        reason: e.to_string(),
+                    });
+                }
+            };
+            let has_newer = messages.len() > JUMP_LIMIT;
+            messages.truncate(JUMP_LIMIT);
+            let at = messages.first().map_or(at, |m| m.at);
+            let mut lines = stored_lines(&shared.store, &account, messages);
             with_reactions(&shared.store, &account, &chat, room, &mut lines);
             tell(Msg::Jumped {
+                opening,
                 account,
                 chat,
                 lines,
                 at,
+                has_newer,
+                unread: unread.is_some(),
+            });
+        }
+        Action::Newer {
+            opening,
+            account,
+            chat,
+            room,
+            after,
+        } => {
+            let page = match after {
+                Some((at, row)) => {
+                    shared
+                        .store
+                        .messages_from(&account, &chat, (at, row.saturating_add(1)), OLDER_PAGE + 1)
+                }
+                None => shared.store.recent_messages(&account, &chat, HISTORY),
+            };
+            let mut messages = match page {
+                Ok(messages) => messages,
+                Err(e) => {
+                    return tell(Msg::PageError {
+                        request: HistoryRequest::Later,
+                        opening,
+                        account,
+                        chat,
+                        reason: e.to_string(),
+                    });
+                }
+            };
+            let has_newer = after.is_some() && messages.len() > OLDER_PAGE;
+            if has_newer {
+                messages.truncate(OLDER_PAGE);
+            }
+            let mut lines = stored_lines(&shared.store, &account, messages);
+            with_reactions(&shared.store, &account, &chat, room, &mut lines);
+            tell(Msg::Newer {
+                opening,
+                account,
+                chat,
+                lines,
+                after,
+                has_newer,
             });
         }
         Action::ReopenChat { account, jid } => {
@@ -3379,24 +3946,14 @@ async fn perform(action: Action, shared: Shared) {
         }
         Action::NoAutojoin { account, room } => {
             let Some((xmpp, _)) = get(&account) else { return };
-            let marks = match xmpp.bookmarks().await {
-                Ok(marks) => marks,
-                Err(e) => {
-                    tell(Msg::Status(trf!(
-                        "the bookmark of {room} was not changed: {e}",
-                        "закладка {room} не изменилась: {e}"
-                    )));
-                    return;
-                }
-            };
-            if let Some(mut mark) = marks.into_iter().find(|m| m.room == room && m.autojoin) {
-                mark.autojoin = false;
-                if let Err(e) = xmpp.bookmark(&mark).await {
-                    tell(Msg::Status(trf!(
-                        "the bookmark of {room} was not changed: {e}",
-                        "закладка {room} не изменилась: {e}"
-                    )));
-                }
+            if let Err(e) = xmpp
+                .update_bookmark(&room, omtalk_xmpp::bookmarks::Change::DisableAutojoin)
+                .await
+            {
+                tell(Msg::Status(trf!(
+                    "the bookmark of {room} was not changed: {e}",
+                    "закладка {room} не изменилась: {e}"
+                )));
             }
         }
         Action::SetOmemo { account, chat, on } => {
@@ -3447,7 +4004,7 @@ async fn perform(action: Action, shared: Shared) {
                 room,
                 Entry {
                     nick,
-                    open: true,
+                    mode: EntryMode::Open,
                     ..Entry::default()
                 },
             )
@@ -3578,11 +4135,11 @@ async fn perform(action: Action, shared: Shared) {
         }
         Action::Refuse { account, jid } => {
             let Some((xmpp, _)) = get(&account) else { return };
-            let _ = xmpp.refuse_contact(&jid).await;
+            let text = refusal_notice(xmpp.refuse_contact(&jid).await);
             tell(Msg::Notice {
                 account,
                 chat: Some(jid),
-                text: tr!("does not see your status", "не видит ваш статус").into(),
+                text,
             });
         }
         Action::Upload {
@@ -3604,25 +4161,37 @@ async fn perform(action: Action, shared: Shared) {
                     state: Delivery::Failed(reason),
                 })
             };
-            let link = match upload(&xmpp, &shared, &account, &path, encrypted, &id).await {
-                Ok(link) => link,
+            let (link, snapshot) = match upload(&xmpp, &shared, &account, &path, encrypted, &id).await {
+                Ok(uploaded) => uploaded,
                 Err(reason) => return failed(reason),
             };
+            // The user can overwrite the original while PUT is in progress.
+            let cached = if let Some(media) = omtalk_media::Media::shared(&link) {
+                match media.cache_bytes(&shared.cache, &snapshot).await {
+                    Ok(path) => Some((media.url().to_owned(), path)),
+                    Err(e) => {
+                        tell(Msg::Notice {
+                            account: account.clone(),
+                            chat: Some(to.clone()),
+                            text: trf!(
+                                "could not cache the uploaded file: {e}",
+                                "не удалось сохранить отправленный файл в кэш: {e}"
+                            ),
+                        });
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            drop(snapshot);
             tell(Msg::Uploaded {
                 account: account.clone(),
                 id: id.clone(),
                 link: link.clone(),
+                source: path,
+                cached,
             });
-            // The file is here already: put it where the fetched one would go, so the
-            // picture shows without coming down again.
-            if let Some(media) = omtalk_media::Media::shared(&link) {
-                let cached = media.cache_path(&shared.cache);
-                if let Some(dir) = cached.parent() {
-                    let _ = tokio::fs::create_dir_all(dir).await;
-                }
-                let _ = tokio::fs::copy(&path, &cached).await;
-            }
-            fetch_if_media(&link, true, &shared);
             if encrypted && room {
                 save_own(
                     &shared,
@@ -3641,14 +4210,11 @@ async fn perform(action: Action, shared: Shared) {
             }
             let extra = markable_room.then(receipts::markable);
             let sent = if encrypted {
-                let report = if room {
-                    omemo
-                        .send_group_with(&to, &link, &id, extra.into_iter().collect())
-                        .await
-                } else {
-                    omemo.send_with_id(&to, &link, &id).await
-                };
-                report.map(drop).map_err(|e| e.to_string())
+                omemo
+                    .send_reporting(&to, room, &link, &id, extra.into_iter().collect(), |report| {
+                        report_omemo(tell, &account, &to, report)
+                    })
+                    .await
             } else {
                 let mut message = if room {
                     Message::groupchat(Some(to.clone().into()))
@@ -3668,12 +4234,12 @@ async fn perform(action: Action, shared: Shared) {
                         .build(),
                 );
                 receipts::mark_outgoing(&mut message, &id);
-                xmpp.send(message).await.map_err(|e| e.to_string())
+                xmpp.send(message).await.map_err(omtalk_omemo::Error::from)
             };
-            match sent {
-                Ok(()) => {
+            match attachment_delivery(sent) {
+                Ok(state) => {
                     // A room's copy back goes into the history when it comes.
-                    if !(room && !encrypted) {
+                    if !room || encrypted {
                         save_own(
                             &shared,
                             &account,
@@ -3682,7 +4248,7 @@ async fn perform(action: Action, shared: Shared) {
                             &id,
                             Own {
                                 encrypted,
-                                delivery: Some(omtalk_store::Delivery::Sent),
+                                delivery: kept_delivery(&state),
                                 shared_file: true,
                                 reply_to: None,
                                 replaces: None,
@@ -3692,12 +4258,14 @@ async fn perform(action: Action, shared: Shared) {
                     tell(Msg::Delivery {
                         account: account.clone(),
                         id: id.clone(),
-                        state: Delivery::Sent,
+                        state: state.clone(),
                     });
-                    tell(Msg::MessageSent {
-                        account: account.clone(),
-                        chat: to.clone(),
-                    });
+                    if state == Delivery::Sent {
+                        tell(Msg::MessageSent {
+                            account: account.clone(),
+                            chat: to.clone(),
+                        });
+                    }
                 }
                 Err(e) => failed(e),
             }
@@ -3718,7 +4286,11 @@ async fn perform(action: Action, shared: Shared) {
                 )));
             }
         }
-        Action::Devices { account, jid } => {
+        Action::Devices {
+            opening,
+            account,
+            jid,
+        } => {
             let Some((_, omemo)) = get(&account) else { return };
             let seen = shared.store.devices_seen(&account, &jid).unwrap_or_default();
             let rows = |devices: Vec<omtalk_omemo::DeviceInfo>| -> Vec<DeviceRow> {
@@ -3738,6 +4310,7 @@ async fn perform(action: Action, shared: Shared) {
             let known = omemo.known_devices(&jid).await;
             if !known.is_empty() {
                 tell(Msg::Devices {
+                    opening,
                     account: account.clone(),
                     jid: jid.clone(),
                     rows: rows(known),
@@ -3746,13 +4319,17 @@ async fn perform(action: Action, shared: Shared) {
             match omemo.devices(&jid).await {
                 Ok(devices) => {
                     let rows = rows(devices);
-                    tell(Msg::Devices { account, jid, rows });
+                    tell(Msg::Devices {
+                        opening,
+                        account,
+                        jid,
+                        rows,
+                    });
                 }
-                Err(e) => tell(Msg::Notice {
-                    account,
-                    chat: Some(jid),
-                    text: trf!("devices: {e}", "устройства: {e}"),
-                }),
+                Err(e) => tell(Msg::Status(trf!(
+                    "devices of {jid}: {e}",
+                    "устройства {jid}: {e}"
+                ))),
             }
         }
         Action::Services { request, title } => {
@@ -3808,7 +4385,7 @@ async fn perform(action: Action, shared: Shared) {
                         });
                     }
                 }
-                Request::Browse { jid, node, .. } => {
+                Request::Browse { token, jid, node, .. } => {
                     // Commands are listed under the address itself, not under its nodes.
                     let (info, items, commands) = tokio::join!(
                         xmpp.disco_info(&jid, node.as_deref()),
@@ -3839,9 +4416,16 @@ async fn perform(action: Action, shared: Shared) {
                             })
                         }
                     };
-                    tell(Msg::Listed { jid, node, listing });
+                    tell(Msg::Listed {
+                        token,
+                        account,
+                        jid,
+                        node,
+                        listing,
+                    });
                 }
                 Request::Execute {
+                    token,
                     jid,
                     node,
                     session,
@@ -3853,6 +4437,8 @@ async fn perform(action: Action, shared: Shared) {
                     // A cancelled command's window is already gone.
                     if action != CommandAction::Cancel {
                         tell(Msg::Stepped {
+                            token,
+                            account,
                             jid,
                             title,
                             step: step.map_err(|e| service_error(&e)),
@@ -3942,51 +4528,20 @@ async fn perform(action: Action, shared: Shared) {
                 &xmpp,
                 &omemo,
                 &shared,
-                room.clone(),
+                room,
                 Entry {
                     nick,
-                    open: true,
+                    mode: EntryMode::Create(name.as_deref()),
                     ..Entry::default()
                 },
             )
             .await;
-            // The room was just made and is locked until configured: private, as OMEMO
-            // in a room needs, kept, and named.
-            match xmpp.make_private_named(&room, name.as_deref()).await {
-                Ok(()) => {
-                    tell(Msg::Log {
-                        account: account.clone(),
-                        text: trf!("room {room} created", "создана комната {room}"),
-                    });
-                    tell(Msg::RoomName { account, room, name });
-                }
-                Err(e) => tell(Msg::Notice {
-                    account,
-                    chat: Some(room),
-                    text: trf!(
-                        "the room was not set up (it may have been someone else's): {}",
-                        "комната не настроилась (может, она уже была чужой): {}",
-                        service_error(&e)
-                    ),
-                }),
-            }
         }
         Action::Invite { account, room, jid } => {
             let Some((xmpp, _)) = get(&account) else { return };
-            let made = xmpp
-                .set_affiliation(&room, &jid, omtalk_xmpp::Affiliation::Member)
-                .await;
-            let result = match made {
-                Ok(()) => xmpp.invite(&room, &jid).await,
-                Err(e) => Err(e),
-            };
-            let text = match result {
+            let text = match invite(&xmpp, &room, &jid).await {
                 Ok(()) => trf!("{jid} invited to the room", "{jid} позван(а) в комнату"),
-                Err(e) => trf!(
-                    "{jid} could not be invited: {}",
-                    "{jid} не позвать: {}",
-                    service_error(&e)
-                ),
+                Err(e) => trf!("{jid} could not be invited: {e}", "{jid} не позвать: {e}"),
             };
             tell(Msg::Notice {
                 account: account.clone(),
@@ -4007,17 +4562,15 @@ async fn perform(action: Action, shared: Shared) {
                 Ok(_) => {
                     let _ = shared.store.remember_room(&account, &room, &nick);
                     // The account's other clients keep the room under the new nick too.
-                    let bookmarks = xmpp.bookmarks().await.unwrap_or_default();
-                    let mut mark = bookmarks.into_iter().find(|b| b.room == room).unwrap_or(
-                        omtalk_xmpp::bookmarks::Bookmark {
-                            room: room.clone(),
-                            name: None,
-                            nick: None,
-                            autojoin: true,
-                        },
-                    );
-                    mark.nick = Some(nick);
-                    let _ = xmpp.bookmark(&mark).await;
+                    if let Err(e) = xmpp
+                        .update_bookmark(&room, omtalk_xmpp::bookmarks::Change::Nick(&nick))
+                        .await
+                    {
+                        tell(Msg::Status(trf!(
+                            "the nick changed but the bookmark of {room} was not saved: {e}",
+                            "ник сменился, но закладка {room} не сохранилась: {e}"
+                        )));
+                    }
                 }
                 Err(e) => tell(Msg::Notice {
                     account,
@@ -4026,43 +4579,38 @@ async fn perform(action: Action, shared: Shared) {
                 }),
             }
         }
-        Action::History { account, peer } => {
-            // A chat closed and opened again has its history here: that, not the archive
-            // read a second time (and every message kept twice).
-            let kept = shared
-                .store
-                .recent_messages(&account, &peer, HISTORY)
-                .unwrap_or_default();
-            if !kept.is_empty() {
-                let mut lines = stored_lines(&shared.store, &account, kept);
-                with_reactions(&shared.store, &account, &peer, false, &mut lines);
-                tell(Msg::Restored {
-                    account,
-                    chat: peer,
-                    lines,
-                });
-                return;
-            }
-            let Some((_, omemo)) = get(&account) else { return };
-            match omemo.history_with(&peer, HISTORY_FROM_ARCHIVE).await {
-                Ok(history) => {
-                    for message in history.messages {
-                        deliver(&shared, &account, message);
-                    }
-                    if history.unreadable > 0 {
-                        tell(Msg::Notice {
-                            account,
-                            chat: Some(peer),
-                            text: unreadable_words(history.unreadable),
-                        });
-                    }
+        Action::History {
+            opening,
+            account,
+            peer,
+        } => {
+            let result = match shared.store.recent_messages(&account, &peer, HISTORY) {
+                Ok(kept) if !kept.is_empty() => {
+                    let mut lines = stored_lines(&shared.store, &account, kept);
+                    with_reactions(&shared.store, &account, &peer, false, &mut lines);
+                    tell(Msg::Restored {
+                        opening,
+                        account,
+                        chat: peer,
+                        lines,
+                    });
+                    return;
                 }
-                Err(e) => tell(Msg::Notice {
-                    account,
-                    chat: Some(peer),
-                    text: trf!("history from the server: {e}", "история с сервера: {e}"),
-                }),
-            }
+                Ok(_) => match get(&account) {
+                    Some((_, omemo)) => omemo
+                        .history_with(&peer, HISTORY_FROM_ARCHIVE)
+                        .await
+                        .map_err(|e| trf!("history from the server: {e}", "история с сервера: {e}")),
+                    None => Err(tr!("account offline", "аккаунт не в сети").into()),
+                },
+                Err(e) => Err(trf!("local history: {e}", "локальная история: {e}")),
+            };
+            tell(Msg::FetchedHistory {
+                opening,
+                account,
+                peer,
+                result,
+            });
         }
         Action::Avatar { account, jid, room } => {
             let Some((xmpp, _)) = get(&account) else { return };
@@ -4083,31 +4631,38 @@ async fn perform(action: Action, shared: Shared) {
             });
         }
         Action::Keys(request) => {
-            let account = match &request {
-                crate::keys::Request::Load { account, .. }
-                | crate::keys::Request::Trust { account, .. }
-                | crate::keys::Request::Remove { account, .. } => account.clone(),
-            };
+            use crate::keys::{Operation, Request};
+            let Request {
+                token,
+                account,
+                peer,
+                operation,
+            } = request;
             let Some((_, omemo)) = get(&account) else { return };
-            let peer = match request {
-                crate::keys::Request::Load { peer, .. } => peer,
-                crate::keys::Request::Trust {
-                    owner, device, trust, ..
-                } => {
+            let reply = |rows| {
+                tell(Msg::Keys {
+                    token,
+                    account: account.clone(),
+                    peer: peer.clone(),
+                    rows,
+                })
+            };
+            match operation {
+                Operation::Load => {}
+                Operation::Trust { owner, device, trust } => {
                     if let Err(e) = omemo.set_trust(&owner, device, trust).await {
-                        tell(Msg::Keys(Err(e.to_string())));
+                        reply(Err(e.to_string()));
                         return;
                     }
                     // The pane beside the chat shows it too.
                     tell(Msg::DevicesStale {
                         account: account.clone(),
-                        jid: owner.clone(),
+                        jid: owner,
                     });
-                    (owner != account).then_some(owner)
                 }
-                crate::keys::Request::Remove { device, .. } => {
+                Operation::Remove { device } => {
                     if let Err(e) = omemo.remove_own_device(device).await {
-                        tell(Msg::Keys(Err(e.to_string())));
+                        reply(Err(e.to_string()));
                         return;
                     }
                     tell(Msg::Log {
@@ -4117,12 +4672,9 @@ async fn perform(action: Action, shared: Shared) {
                             "устройство {device} удалено из списка"
                         ),
                     });
-                    None
                 }
-            };
-            tell(Msg::Keys(
-                key_rows(&omemo, &shared.store, &account, peer.as_ref()).await,
-            ));
+            }
+            reply(key_rows(&omemo, &shared.store, &account, peer.as_ref()).await);
         }
         Action::Copy(text) => {
             // wl-copy is quick; OSC 52 writes to the terminal, which the drawing also does,
@@ -4136,29 +4688,7 @@ async fn perform(action: Action, shared: Shared) {
                 Err(e) => tell(Msg::Status(trf!("not copied: {e}", "не скопировалось: {e}"))),
             }
         }
-        Action::PastePrimary | Action::PasteClipboard => {
-            let primary = action_is_primary(&action);
-            let folder = shared.cache.join("pasted");
-            let pasted = tokio::task::spawn_blocking(move || {
-                // A picture in the clipboard is kept as a file and offered for sending.
-                if !primary && clipboard::holds_image() {
-                    return clipboard::image_to(&folder).map(Err);
-                }
-                if primary {
-                    clipboard::primary()
-                } else {
-                    clipboard::clipboard()
-                }
-                .map(Ok)
-            })
-            .await
-            .unwrap_or_else(|e| Err(e.to_string()));
-            match pasted {
-                Ok(Ok(text)) => tell(Msg::Paste(text)),
-                Ok(Err(picture)) => tell(Msg::Offer(picture)),
-                Err(e) => tell(Msg::Status(e)),
-            }
-        }
+        Action::PastePrimary | Action::PasteClipboard => {} // Handled by the loop with its input context.
         Action::Fetch(link) => {
             fetch_media(link, shared.clone()).await;
         }
@@ -4333,7 +4863,7 @@ const KEPT_OMEMO: &str = "omemo/";
 const SEARCH_LIMIT: usize = 200;
 
 /// How many messages a chat shown from a search result holds from it on.
-const JUMP_LIMIT: usize = 5000;
+const JUMP_LIMIT: usize = HISTORY;
 
 /// How many older messages one scroll to the top brings.
 const OLDER_PAGE: usize = 50;
@@ -4350,15 +4880,83 @@ struct Own {
     replaces: Option<String>,
 }
 
+/// Only a positive acknowledgement commits an optimistic edit. A queued
+/// correction may receive its first confirmation directly from the peer.
+fn save_confirmed_edit(
+    app: &App,
+    shared: &Shared,
+    account: &BareJid,
+    from: Option<&BareJid>,
+    id: &str,
+    state: &Delivery,
+) {
+    let Some(pending) = app.pending_edit(account, from, id, state) else {
+        return;
+    };
+    let edit = &pending.target;
+    let result = if matches!(state, Delivery::Failed(_)) {
+        let old = &pending.previous;
+        let previous = StoredMessage {
+            rowid: old.rowid,
+            correction_id: old.correction_id.clone(),
+            chat: edit.chat.clone(),
+            sender: account.clone(),
+            nick: None,
+            outgoing: true,
+            encrypted: old.encrypted,
+            body: old.text.clone(),
+            at: old.at,
+            id: old.id.clone(),
+            delivery: old.delivery.as_ref().and_then(kept_delivery),
+            shared_file: old.shared_file,
+            reply_to: old.reply_to.clone(),
+            archive_id: old.archive_id.clone(),
+            untrusted: old.untrusted,
+            edited: old.edited,
+        };
+        shared.store.rollback_correction(account, &edit.id, id, &previous)
+    } else if !pending.accepted && matches!(state, Delivery::Sent | Delivery::Delivered | Delivery::Read) {
+        let message = StoredMessage {
+            rowid: None,
+            correction_id: None,
+            chat: edit.chat.clone(),
+            sender: account.clone(),
+            nick: None,
+            outgoing: true,
+            encrypted: pending.encrypted,
+            body: pending.text.clone(),
+            at: now(),
+            id: Some(id.to_owned()),
+            delivery: kept_delivery(state),
+            shared_file: false,
+            reply_to: None,
+            archive_id: None,
+            untrusted: false,
+            edited: true,
+        };
+        shared.store.correct_message_metadata(account, &edit.id, &message)
+    } else {
+        return;
+    };
+    if let Err(e) = result {
+        let _ = shared.tx.send(Msg::Status(trf!(
+            "edit was not saved: {e}",
+            "правка не сохранена: {e}"
+        )));
+    }
+}
+
 /// Keeps a message sent from here, as on the server: its ✓ is kept with it.
 fn save_own(shared: &Shared, account: &BareJid, chat: &BareJid, text: &str, id: &str, own: Own) {
-    if let Some(original) = &own.replaces {
-        let _ = shared.store.correct_message(account, chat, original, true, text);
+    if own.replaces.is_some() {
+        // Committed when the delivery result is applied, never before sending.
         return;
     }
-    let _ = shared.store.save_message(
+    let saved = shared.store.save_message(
         account,
         &StoredMessage {
+            rowid: None,
+            correction_id: None,
             chat: chat.clone(),
             sender: account.clone(),
             nick: None,
@@ -4375,72 +4973,14 @@ fn save_own(shared: &Shared, account: &BareJid, chat: &BareJid, text: &str, id: 
             edited: false,
         },
     );
-}
-
-/// History and preference changes use the same recognition/download policy as live messages.
-fn analyse_audio(app: &mut App, path: &std::path::Path, shared: &Shared) {
-    if !crate::audio::supported(path)
-        || app.audio_info.contains_key(path)
-        || !app.audio_pending.insert(path.to_owned())
-    {
-        return;
-    }
-    let path = path.to_owned();
-    let tx = shared.tx.clone();
-    tokio::spawn(async move {
-        static SCANS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
-        let Ok(_permit) = SCANS.acquire().await else {
-            return;
-        };
-        let scan = path.clone();
-        let info = tokio::task::spawn_blocking(move || crate::audio::inspect(&scan))
-            .await
-            .unwrap_or_else(|e| Err(e.to_string()));
-        let _ = tx.send(Msg::AudioInfo(path, info));
-    });
-}
-
-fn prepare_media(lines: &mut [Line], shared: &Shared) {
-    let mut links = Vec::new();
-    for line in lines {
-        line.set_image_links(shared.image_links);
-        if let Some(media) = &line.media {
-            links.push(media.link.clone());
-        }
-    }
-    links.sort();
-    links.dedup();
-    for link in links {
-        fetch_if_media(&link, true, shared);
+    if let Err(e) = saved {
+        let _ = shared.tx.send(Msg::Status(trf!(
+            "outgoing message was not saved: {e}",
+            "исходящее сообщение не сохранилось: {e}"
+        )));
     }
 }
 
-fn fetch_if_media(text: &str, shared_file: bool, shared: &Shared) {
-    let media = if shared_file {
-        omtalk_media::Media::shared(text)
-    } else {
-        omtalk_media::Media::from_text(text).or_else(|| {
-            shared
-                .image_links
-                .then(|| omtalk_media::Media::image_link(text))
-                .flatten()
-        })
-    };
-    let Some(media) = media else {
-        return;
-    };
-    // Not by itself: what is here already shows, the rest waits for a click.
-    if !shared.auto_download && media.cached(&shared.cache).is_none() {
-        let _ = shared.tx.send(Msg::Media {
-            url: media.url().to_owned(),
-            state: MediaState::Offered,
-        });
-        return;
-    }
-    tokio::spawn(fetch_media(text.trim().to_owned(), shared.clone()));
-}
-
-/// Fetches (and decrypts) a shared file into the cache, and tells the interface.
 /// Where an avatar is to be read from.
 enum AvatarFrom {
     /// PEP, this one (from a notification).
@@ -4537,59 +5077,8 @@ fn save_avatar(dir: &std::path::Path, bytes: &[u8]) -> Result<String, String> {
     Ok(hash)
 }
 
-async fn fetch_media(link: String, shared: Shared) {
-    let Some(media) = omtalk_media::Media::shared(&link) else {
-        return;
-    };
-    static ACTIVE: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<PathBuf>>> =
-        std::sync::LazyLock::new(Default::default);
-    struct Flight(PathBuf);
-    impl Drop for Flight {
-        fn drop(&mut self) {
-            ACTIVE.lock().unwrap().remove(&self.0);
-        }
-    }
-    let key = media.cache_path(&shared.cache);
-    if !ACTIVE.lock().unwrap().insert(key.clone()) {
-        return;
-    }
-    let _flight = Flight(key);
-    let (tx, url) = (shared.tx.clone(), media.url().to_owned());
-    let last = std::sync::atomic::AtomicU8::new(0);
-    let progress = move |got: u64, total: Option<u64>| {
-        let Some(total) = total.filter(|t| *t > 0) else {
-            return;
-        };
-        let percent = (got * 100 / total).min(99) as u8;
-        // Only when the number changes: a hundred redraws at most.
-        if last.swap(percent, std::sync::atomic::Ordering::Relaxed) != percent {
-            let _ = tx.send(Msg::Media {
-                url: url.clone(),
-                state: MediaState::Downloading(percent),
-            });
-        }
-    };
-    if media.cached(&shared.cache).is_none() {
-        let _ = shared.tx.send(Msg::Media {
-            url: media.url().to_owned(),
-            state: MediaState::Loading,
-        });
-    }
-    let retrying = |attempt| {
-        let _ = shared.tx.send(Msg::Media {
-            url: media.url().to_owned(),
-            state: MediaState::Retrying(attempt),
-        });
-    };
-    let state = match media.fetch_with_retry(&shared.cache, progress, retrying).await {
-        Ok(path) => MediaState::Ready(path),
-        Err(error) => MediaState::Failed(error.to_string()),
-    };
-    let _ = shared.tx.send(Msg::Media {
-        url: media.url().to_owned(),
-        state,
-    });
-}
+#[cfg(test)]
+mod audit;
 
 #[cfg(test)]
 mod tests {
@@ -4780,6 +5269,8 @@ mod tests {
             .save_message(
                 &me,
                 &StoredMessage {
+                    rowid: None,
+                    correction_id: None,
                     chat: room.clone(),
                     sender: "anya@gateway.example.org".parse().unwrap(),
                     nick: Some("Anya".into()),
@@ -4929,6 +5420,8 @@ mod tests {
                 .save_message(
                     &me,
                     &StoredMessage {
+                        rowid: None,
+                        correction_id: None,
                         chat: room.clone(),
                         sender: message.sender.clone(),
                         nick: message.nick.clone(),
@@ -5052,6 +5545,8 @@ mod tests {
         );
         apply(&mut app, validated, &shared);
         let stored = StoredMessage {
+            rowid: None,
+            correction_id: None,
             chat: room.clone(),
             sender: me.clone(),
             nick: Some("Me".into()),
@@ -5068,13 +5563,17 @@ mod tests {
             edited: false,
         };
         shared.store.save_message(&me, &stored).unwrap();
+        let opening = app.chats[index].opening;
         apply(
             &mut app,
             Msg::Jumped {
+                opening,
                 account: me.clone(),
                 chat: room.clone(),
                 lines: stored_lines(&shared.store, &me, vec![stored]),
                 at: 100,
+                has_newer: false,
+                unread: false,
             },
             &shared,
         );
@@ -5442,7 +5941,7 @@ mod tests {
             room.clone(),
             Entry {
                 nick: Some("OldNick".into()),
-                open: true,
+                mode: EntryMode::Open,
                 ..Default::default()
             },
         )
@@ -5494,8 +5993,8 @@ mod tests {
         use super::*;
         use std::time::Duration;
         use tokio::time::timeout;
-        let (_accounts, events, account) = login_plain("u79").await;
-        let (_silent_accounts, _silent_events, silent) = login_plain("u80").await;
+        let (_accounts, events, account) = login_plain("u84").await;
+        let (_silent_accounts, _silent_events, silent) = login_plain("u85").await;
         let me = account.jid().clone();
         let ready: BareJid = format!("zstartup-{}@muc.localhost", receipts::new_id())
             .parse()
@@ -5561,7 +6060,7 @@ mod tests {
         use crate::config::Modifier;
         use std::time::Duration;
         use tokio::time::timeout;
-        let (_accounts, mut events, account) = login_plain("u76").await;
+        let (_accounts, mut events, account) = login_plain("u81").await;
         let me = account.jid().clone();
         let omemo = Omemo::new(
             account.clone(),
@@ -5705,10 +6204,10 @@ mod tests {
         use crate::config::Modifier;
         use std::time::Duration;
         use tokio::time::timeout;
-        let (_old, _, old) = login_plain("u78").await;
+        let (_old, _, old) = login_plain("u83").await;
         old.stop().await;
-        let (_sender_accounts, _, sender) = login_plain("u77").await;
-        let recipient: BareJid = "u78@localhost".parse().unwrap();
+        let (_sender_accounts, _, sender) = login_plain("u82").await;
+        let recipient: BareJid = "u83@localhost".parse().unwrap();
         let link = format!("https://upload.example.org/{}.png", receipts::new_id());
         let mut sent = Message::chat(Some(recipient.clone().into())).with_body(Lang::default(), link.clone());
         sent.payloads.push(
@@ -5722,7 +6221,7 @@ mod tests {
         );
         receipts::mark_outgoing(&mut sent, &receipts::new_id());
         sender.send(sent).await.unwrap();
-        let (_receiver_accounts, mut events, receiver) = login_plain("u78").await;
+        let (_receiver_accounts, mut events, receiver) = login_plain("u83").await;
         let omemo = Omemo::new(
             receiver.clone(),
             omtalk_omemo::State::new(OwnKeys::generate(0).unwrap()),
@@ -6139,6 +6638,8 @@ mod tests {
                 .save_message(
                     &me,
                     &StoredMessage {
+                        rowid: None,
+                        correction_id: None,
                         chat: peer.clone(),
                         sender: "bob@example.org".parse().unwrap(),
                         nick: Some("bob".into()),
@@ -6248,6 +6749,8 @@ mod tests {
             .save_message(
                 &me,
                 &StoredMessage {
+                    rowid: None,
+                    correction_id: None,
                     chat: peer.clone(),
                     sender: "bob@example.org".parse().unwrap(),
                     nick: Some("bob".into()),

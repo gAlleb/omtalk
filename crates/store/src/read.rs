@@ -8,6 +8,8 @@ use crate::{BareJid, Error, Store};
 
 #[derive(Clone, Debug)]
 pub struct ReadPoint {
+    pub rowid: Option<i64>,
+    pub nick: Option<String>,
     pub at: i64,
     pub id: Option<String>,
     pub archive_id: Option<String>,
@@ -32,8 +34,31 @@ fn local(db: &Connection, account: &BareJid, chat: &BareJid) -> Result<Option<(i
     }))
 }
 
+/// No read frontier means this user has not opened the chat yet. Record
+/// the first newly received row without retroactively marking old databases
+/// or pages fetched while scrolling as unread.
+pub(crate) fn first_unread(
+    db: &Connection,
+    account: &BareJid,
+    chat: &BareJid,
+    row: i64,
+) -> Result<(), Error> {
+    db.execute(
+        "INSERT OR IGNORE INTO kept(key,value) SELECT ?1,?2 WHERE NOT EXISTS (SELECT 1 FROM kept WHERE key=?3)",
+        params![format!("read-first/{account}/{chat}"), row.to_string(), key(account,chat)],
+    )?;
+    Ok(())
+}
+
 fn advance(db: &Connection, account: &BareJid, chat: &BareJid, cursor: (i64, i64)) -> Result<(), Error> {
-    if local(db, account, chat)?.is_none_or(|old| cursor > old) {
+    let previous = local(db, account, chat)?;
+    if previous.is_none() {
+        db.execute(
+            "DELETE FROM kept WHERE key=?1",
+            [format!("read-first/{account}/{chat}")],
+        )?;
+    }
+    if previous.is_none_or(|old| cursor > old) {
         db.execute(
             "INSERT OR REPLACE INTO kept (key, value) VALUES (?1, ?2)",
             params![key(account, chat), format!("{}/{}", cursor.0, cursor.1)],
@@ -43,21 +68,60 @@ fn advance(db: &Connection, account: &BareJid, chat: &BareJid, cursor: (i64, i64
 }
 
 impl Store {
-    /// Remember precisely the displayed message, not newer messages already stored
-    /// by a background task. Row order distinguishes messages in the same second.
+    pub fn restored_unread(&self, account: &BareJid, chat: &BareJid) -> Result<Option<usize>, Error> {
+        if let Some(count) = self.unread_after_mark(account, chat, None)? {
+            return Ok(Some(count));
+        }
+        let db = self.db.lock().unwrap();
+        let first = db
+            .query_row(
+                "SELECT CAST(value AS INTEGER) FROM kept WHERE key=?1",
+                [format!("read-first/{account}/{chat}")],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?;
+        let Some(first) = first else { return Ok(None) };
+        let count = db.query_row(
+            "SELECT COUNT(*) FROM message_history WHERE account=?1 AND chat=?2 AND outgoing=0 AND rowid>=?3
+             AND at>=(SELECT at FROM messages WHERE rowid=?3)",
+            params![account.as_str(), chat.as_str(), first],
+            |r| r.get::<_, i64>(0),
+        )?;
+        Ok(Some(count as usize))
+    }
+
+    /// The archive ID outranks a reused client ID. A local row identifies
+    /// loaded id-less messages precisely even within the same second.
     pub fn read_locally(&self, account: &BareJid, chat: &BareJid, point: &ReadPoint) -> Result<(), Error> {
         let db = self.db.lock().unwrap();
-        let cursor: Option<(i64, i64)> = db
+        let (condition, value) = if let Some(id) = point.archive_id.as_deref().filter(|s| !s.is_empty()) {
+            ("archive_id=?4", rusqlite::types::Value::Text(id.into()))
+        } else if let Some(row) = point.rowid {
+            ("rowid=?4", rusqlite::types::Value::Integer(row))
+        } else if let Some(id) = point.id.as_deref().filter(|s| !s.is_empty()) {
+            (
+                "id=?4 AND (outgoing=1 OR nick IS ?5)",
+                rusqlite::types::Value::Text(id.into()),
+            )
+        } else {
+            (
+                "at=?4 AND (outgoing=1 OR nick IS ?5)",
+                rusqlite::types::Value::Integer(point.at),
+            )
+        };
+        let sql = format!(
+            "SELECT at,rowid FROM message_history WHERE account=?1 AND chat=?2 AND outgoing=?3
+             AND {condition} ORDER BY (at=?6) DESC, at DESC, rowid DESC LIMIT 1"
+        );
+        let cursor = db
             .query_row(
-                "SELECT at, rowid FROM message_history WHERE account = ?1 AND chat = ?2 AND outgoing = ?5 AND
-             ((?3 IS NOT NULL AND id = ?3) OR (?4 IS NOT NULL AND archive_id = ?4) OR
-              (?3 IS NULL AND ?4 IS NULL AND at = ?6)) ORDER BY at DESC, rowid DESC LIMIT 1",
+                &sql,
                 params![
                     account.as_str(),
                     chat.as_str(),
-                    point.id,
-                    point.archive_id,
                     point.outgoing,
+                    value,
+                    point.nick,
                     point.at
                 ],
                 |r| Ok((r.get(0)?, r.get(1)?)),
@@ -150,6 +214,8 @@ mod tests {
         let chat: BareJid = "#test%irc.example.org@irc.example.org".parse().unwrap();
         let elsewhere: BareJid = "#other%irc.example.org@irc.example.org".parse().unwrap();
         let message = |id: &str, archive: Option<&str>| StoredMessage {
+            rowid: None,
+            correction_id: None,
             chat: chat.clone(),
             sender: "bob@example.org".parse().unwrap(),
             nick: Some("bob".into()),
@@ -166,6 +232,8 @@ mod tests {
             edited: false,
         };
         let point = |id: &str| ReadPoint {
+            rowid: None,
+            nick: Some("bob".into()),
             at: 100,
             id: Some(id.into()),
             archive_id: None,

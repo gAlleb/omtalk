@@ -150,15 +150,19 @@ pub fn image_to(folder: &std::path::Path) -> Result<std::path::PathBuf, String> 
             )
             .to_owned()
         })?;
+    save_picture(folder, &png)
+}
+
+fn save_picture(folder: &std::path::Path, png: &[u8]) -> Result<std::path::PathBuf, String> {
     std::fs::create_dir_all(folder).map_err(|e| e.to_string())?;
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or_default();
     // The name goes to the server and the other side: plain Latin, whatever the
     // interface's language.
-    let path = folder.join(format!("picture-{stamp}.png"));
-    std::fs::write(&path, &png).map_err(|e| e.to_string())?;
+    let path = folder.join(format!("picture-{}.png", omtalk_xmpp::receipts::new_id()));
+    let mut file = std::fs::File::create_new(&path).map_err(|e| e.to_string())?;
+    if let Err(error) = file.write_all(png) {
+        let _ = std::fs::remove_file(&path);
+        return Err(error.to_string());
+    }
     Ok(path)
 }
 
@@ -217,6 +221,16 @@ pub fn osc52(text: &str, tmux: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn consecutive_pastes_never_overwrite_an_earlier_picture() {
+        let dir = tempfile::tempdir().unwrap();
+        let one = save_picture(dir.path(), b"first").unwrap();
+        let two = save_picture(dir.path(), b"second").unwrap();
+        assert_ne!(one, two);
+        assert_eq!(std::fs::read(one).unwrap(), b"first");
+        assert_eq!(std::fs::read(two).unwrap(), b"second");
+    }
 
     #[test]
     fn wayland_first_then_xclip_then_xsel_and_each_is_called_as_it_wants() {

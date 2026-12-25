@@ -119,9 +119,16 @@ pub fn occupant(presence: &Presence) -> Option<Occupant> {
     })
 }
 
+/// The room may assign a different nick (210). Only 201 confirms a new room.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Joined {
+    pub nick: String,
+    pub created: bool,
+}
+
 /// Whether a presence from a room answers our entering it: our own presence back (status
 /// 110) lets us in, an error presence refuses.
-pub(crate) fn join_outcome(presence: &Presence) -> Option<(BareJid, Result<String, Error>)> {
+pub(crate) fn join_outcome(presence: &Presence) -> Option<(BareJid, Result<Joined, Error>)> {
     let room = presence.from.as_ref()?.to_bare();
     if presence.type_ == PresenceType::Error {
         let error = presence
@@ -131,8 +138,18 @@ pub(crate) fn join_outcome(presence: &Presence) -> Option<(BareJid, Result<Strin
         return Some((room, Err(Error::Stanza(Box::new(error)))));
     }
     // Under the nick the room gives, which a gateway may change (biboumi, status 210).
-    let entered = occupant(presence).filter(|o| o.is_self && o.present)?;
-    Some((room, Ok(entered.nick)))
+    let from = presence.from.as_ref()?.try_as_full().ok()?;
+    let item = user_item(presence)?;
+    if presence.type_ != PresenceType::None || !item.codes.contains(&110) {
+        return None;
+    }
+    Some((
+        room,
+        Ok(Joined {
+            nick: from.resource().to_string(),
+            created: item.codes.contains(&201),
+        }),
+    ))
 }
 
 /// Whether one is still in a room, as the room says to a ping of one's own occupant
@@ -181,6 +198,11 @@ impl Account {
     /// `conflict` for a nick in use, `forbidden` for a ban. Creates the room if it does
     /// not exist yet; configure it with [`Account::make_private`] right after.
     pub async fn join(&self, room: &BareJid, nick: &str) -> Result<String, Error> {
+        self.join_with_outcome(room, nick).await.map(|entry| entry.nick)
+    }
+
+    /// Like `join`, also distinguishing creation from entry into an existing room.
+    pub async fn join_with_outcome(&self, room: &BareJid, nick: &str) -> Result<Joined, Error> {
         let to = room
             .with_resource_str(nick)
             .map_err(|e| Error::Unexpected(e.to_string()))?;
@@ -197,7 +219,7 @@ impl Account {
         let joined = self.join_room(room.clone(), presence).await;
         match &joined {
             // In, under the nick the room gave.
-            Ok(given) => self.entered(room, Some(given)),
+            Ok(given) => self.entered(room, Some(&given.nick)),
             // Refused: out, or still in under the nick one had.
             Err(_) => self.entered(room, was.as_deref()),
         }
@@ -379,13 +401,26 @@ impl Account {
             .get(Some(Jid::from(room.clone())), query)
             .await?
             .ok_or_else(|| Error::Unexpected("empty affiliation list answer".into()))?;
-        Ok(answer
-            .children()
-            .filter(|item| item.is("item", MUC_ADMIN))
-            .filter_map(|item| item.attr(xml_ncname!("jid"))?.parse::<Jid>().ok())
-            .map(|jid| jid.to_bare())
-            .collect())
+        affiliation_list(&answer)
     }
+}
+
+/// A missing or unreadable address must not turn a partial answer into evidence
+/// that an invitee has no existing privileges or ban.
+fn affiliation_list(answer: &Element) -> Result<Vec<BareJid>, Error> {
+    if !answer.is("query", MUC_ADMIN) {
+        return Err(Error::Unexpected("invalid affiliation list".into()));
+    }
+    answer
+        .children()
+        .filter(|item| item.is("item", MUC_ADMIN))
+        .map(|item| {
+            item.attr(xml_ncname!("jid"))
+                .and_then(|jid| jid.parse::<Jid>().ok())
+                .map(|jid| jid.to_bare())
+                .ok_or_else(|| Error::Unexpected("missing address in affiliation list".into()))
+        })
+        .collect()
 }
 
 fn affiliation_name(affiliation: &Affiliation) -> &'static str {
@@ -450,6 +485,41 @@ pub fn invitation_of(message: &xmpp_parsers::message::Message) -> Option<(BareJi
 #[cfg(test)]
 mod invitation_tests {
     use super::*;
+
+    #[test]
+    fn incomplete_affiliation_lists_do_not_authorise_membership_changes() {
+        let empty = Element::builder("query", MUC_ADMIN).build();
+        assert!(affiliation_list(&empty).unwrap().is_empty());
+        let incomplete = Element::builder("query", MUC_ADMIN)
+            .append(Element::builder("item", MUC_ADMIN).build())
+            .build();
+        assert!(affiliation_list(&incomplete).is_err());
+        assert!(affiliation_list(&Element::builder("query", MUC_OWNER).build()).is_err());
+    }
+
+    #[test]
+    fn only_a_creation_status_on_our_available_presence_confirms_creation() {
+        for (codes, expected) in [
+            (&[110, 201][..], Some(true)),
+            (&[110, 210][..], Some(false)),
+            (&[201][..], None),
+        ] {
+            let mut x =
+                Element::builder("x", ns::MUC_USER).append(Element::builder("item", ns::MUC_USER).build());
+            for code in codes {
+                x = x.append(
+                    Element::builder("status", ns::MUC_USER)
+                        .attr(xml_ncname!("code").into(), code.to_string())
+                        .build(),
+                );
+            }
+            let mut presence = Presence::available().with_from("r@muc.example/n".parse::<Jid>().unwrap());
+            presence.payloads.push(x.build());
+            assert_eq!(join_outcome(&presence).map(|(_, r)| r.unwrap().created), expected);
+            presence.type_ = PresenceType::Unavailable;
+            assert!(join_outcome(&presence).is_none());
+        }
+    }
 
     #[test]
     fn room_info_distinguishes_irc_from_xmpp_without_guessing_from_the_name() {

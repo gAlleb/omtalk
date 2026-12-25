@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- Each account and chat keeps its own draft, reply and edit. Editing literal commands no longer executes them. Invalid contact addresses stop removal.
+- Creating an existing room preserves its settings. Invitations keep existing affiliations and bans. Nick and autojoin changes keep additional bookmark fields.
+- Delayed device, service and clipboard responses are checked against the window or input that requested them. Concurrent settings changes are written in order.
+- History recovery handles interrupted first pages, reconnects and colliding room message IDs. Search can page in both directions. End loads the most recent messages.
+- Read status survives restarts and closed chats. Scrolling up keeps new arrivals unread. Failed edits restore the original message and successful corrections update protection indicators and previews.
+- Trust warnings cover actions and attachments. Labels leave the whole message visible. Large conversations render only the relevant part of the history.
+- Voice recording finishes automatically at ten minutes. Audio honours custom configuration directories. Uploads check transfer limits before reading the file and report partial delivery.
+- The CLI shares account locks with the TUI. Automated checks run before packaging release binaries.
+
 ## 0.1.16 — 2026-11-28
 
 - The built-in player can play AAC attachments whose channel count is first reported by the decoder, including MP4 audio sent with an `.mp3` filename.

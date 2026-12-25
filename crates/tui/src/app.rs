@@ -49,6 +49,7 @@ pub enum Delivery {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Line {
+    pub rowid: Option<i64>,
     /// Unix time, seconds.
     pub at: i64,
     pub who: String,
@@ -78,6 +79,8 @@ pub struct Line {
     pub id: Option<String>,
     /// For one's own messages sent from here: how far it has got.
     pub delivery: Option<Delivery>,
+    /// Receipts for an edit name its stanza. Replies and further edits name the original.
+    pub correction_id: Option<String>,
     /// A shared file the message is, if it is one.
     pub media: Option<MediaSlot>,
     /// Explicit upload marker, kept apart from optional previews of ordinary links.
@@ -124,6 +127,28 @@ impl MediaSlot {
 }
 
 impl Line {
+    pub fn delivery_id(&self) -> Option<&str> {
+        self.correction_id.as_deref().or(self.id.as_deref())
+    }
+
+    fn replace_body(&mut self, text: &str, encrypted: bool, untrusted: bool, shared: bool, previews: bool) {
+        let mut body = Self::message_sharing(
+            self.at,
+            String::new(),
+            text.to_owned(),
+            encrypted,
+            self.outgoing,
+            shared,
+        );
+        body.set_image_links(previews);
+        self.text = body.text;
+        self.media = body.media;
+        self.shared_file = shared;
+        self.edited = true;
+        self.encrypted = encrypted;
+        self.untrusted = untrusted;
+    }
+
     /// Changing preview preferences must not hide real uploads or reset loaded images.
     pub fn set_image_links(&mut self, enabled: bool) {
         if self.shared_file || omtalk_media::Media::from_text(&self.text).is_some() {
@@ -161,6 +186,7 @@ impl Line {
         };
         let media = media.map(|media| MediaSlot::new(&text, media));
         Self {
+            rowid: None,
             at,
             who,
             text,
@@ -179,6 +205,7 @@ impl Line {
             shared_file,
             id: None,
             delivery: None,
+            correction_id: None,
         }
     }
 }
@@ -194,14 +221,27 @@ pub struct DeviceRow {
     pub trust: omtalk_omemo::Trust,
 }
 
+/// A failed load must not turn a partial tail into an acknowledgement.
+/// Selecting again retries the lookup. End explicitly returns to the tail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnreadPage {
+    Idle,
+    Loading,
+    Failed,
+}
+
 #[derive(Debug, Clone)]
 pub struct Chat {
+    /// Distinguish two openings of the same address when old work completes late.
+    pub opening: u64,
     pub readers: crate::readers::Readers,
     pub account: BareJid,
     pub jid: BareJid,
     pub kind: ChatKind,
     pub lines: Vec<Line>,
     pub unread: usize,
+    /// Waiting for the first unread row, which predates the in-memory page.
+    pub unread_page: UnreadPage,
     pub unread_mention: bool,
     /// Messages typed here go out encrypted. On unless the user turns it off.
     pub omemo: bool,
@@ -212,6 +252,11 @@ pub struct Chat {
     pub scroll: usize,
     /// Older messages asked for (scrolled to the top), not here yet.
     pub older_loading: bool,
+    /// The displayed window ends before the latest stored message.
+    pub has_newer: bool,
+    pub newer_loading: bool,
+    /// Disambiguate rows with the same second when continuing forward.
+    pub jump_rowid: Option<i64>,
     /// Nothing older to be had: the store and the archive have given all.
     pub older_done: bool,
     /// Where the archive's next older page ends: the oldest of the last page read.
@@ -268,6 +313,20 @@ pub fn standing_mark(
     }
 }
 
+/// A room nickname can change or be reused. Prefer a shared identity
+/// namespace whenever both deliveries have one.
+fn same_author(a: &BTreeSet<String>, b: &BTreeSet<String>, same_nick: bool) -> bool {
+    for prefix in ["occupant:", "jid:"] {
+        if let (Some(first), Some(second)) = (
+            a.iter().find(|id| id.starts_with(prefix)),
+            b.iter().find(|id| id.starts_with(prefix)),
+        ) {
+            return first == second;
+        }
+    }
+    same_nick
+}
+
 impl Chat {
     /// The nicks here, those with standing first (owners, admins, moderators, members),
     /// each group by name.
@@ -283,19 +342,25 @@ impl Chat {
     }
 
     pub fn new(account: BareJid, jid: BareJid, kind: ChatKind) -> Self {
+        static OPENINGS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         Self {
+            opening: OPENINGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             readers: crate::readers::Readers::default(),
             account,
             jid,
             kind,
             lines: Vec::new(),
             unread: 0,
+            unread_page: UnreadPage::Idle,
             unread_mention: false,
             omemo: true,
             muted: false,
             bot: false,
             scroll: 0,
             older_loading: false,
+            has_newer: false,
+            newer_loading: false,
+            jump_rowid: None,
             older_done: false,
             older_before: None,
             jump_to: None,
@@ -326,6 +391,7 @@ impl Chat {
         self.unread = count;
         if count == 0 {
             self.unread_mention = false;
+            self.unread_page = UnreadPage::Idle;
         }
     }
 
@@ -527,11 +593,21 @@ pub enum Action {
     /// The messages of `chat` before what it shows: `have` of them are shown (and kept),
     /// `before` is where the archive's page ends, if known.
     Older {
+        opening: u64,
         account: BareJid,
         chat: BareJid,
         room: bool,
         have: usize,
+        anchor: Option<(i64, i64)>,
         before: Option<String>,
+    },
+    /// Continue a historical window, or replace it with the tail on End.
+    Newer {
+        opening: u64,
+        account: BareJid,
+        chat: BareJid,
+        room: bool,
+        after: Option<(i64, i64)>,
     },
     /// One's own status, for every account (`/away`, `/dnd`, `/online`).
     SetStatus(omtalk_xmpp::presence::OwnStatus),
@@ -587,10 +663,13 @@ pub enum Action {
     },
     /// `chat` shown from the time `at` on (a search result picked).
     Jump {
+        opening: u64,
         account: BareJid,
         chat: BareJid,
         room: bool,
         at: i64,
+        rowid: Option<i64>,
+        unread: Option<usize>,
     },
     /// One's reactions to the message `id` (XEP-0444), all of them now; as `by` they
     /// are kept.
@@ -628,6 +707,7 @@ pub enum Action {
         jid: BareJid,
     },
     Devices {
+        opening: u64,
         account: BareJid,
         jid: BareJid,
     },
@@ -709,6 +789,7 @@ pub enum Action {
     },
     /// Read a direct chat's history from the account's archive: this device has none.
     History {
+        opening: u64,
         account: BareJid,
         peer: BareJid,
     },
@@ -838,6 +919,23 @@ pub struct Editing {
     pub was: String,
 }
 
+/// Unsent input belongs to one conversation, including its cursor and edit target.
+#[derive(Default)]
+struct Draft {
+    input: String,
+    cursor: usize,
+    editing: Option<Editing>,
+    replying: Option<Replying>,
+}
+
+pub(crate) struct PendingEdit {
+    pub target: Editing,
+    pub previous: Line,
+    pub text: String,
+    pub encrypted: bool,
+    pub accepted: bool,
+}
+
 /// The key, what it does in English, in Russian.
 pub const LEADER_KEYS: &[(&str, &str, &str)] = &[
     ("o", "OMEMO in this chat on/off", "OMEMO в этом чате вкл/выкл"),
@@ -882,6 +980,7 @@ pub const LEADER_KEYS: &[(&str, &str, &str)] = &[
 /// A message `/search` found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Found {
+    pub rowid: Option<i64>,
     pub at: i64,
     pub who: String,
     pub text: String,
@@ -968,6 +1067,8 @@ pub struct App {
     pub input: String,
     /// In characters, not bytes.
     pub cursor: usize,
+    /// Invalidates results from clipboard readers still running after another input.
+    pub input_epoch: u64,
     pub left_width: u16,
     pub right_width: u16,
     pub show_left: bool,
@@ -988,6 +1089,10 @@ pub struct App {
     pub replying: Option<Replying>,
     /// A correction being written, if any.
     pub editing: Option<Editing>,
+    drafts: BTreeMap<(BareJid, BareJid), Draft>,
+    pending_edits: BTreeMap<(BareJid, String), PendingEdit>,
+    // A server ACK can precede a peer's bounce. Keep a bounded undo window.
+    accepted_edits: std::collections::VecDeque<(BareJid, String)>,
     /// The last click in the conversation, to tell a double one.
     pub last_click: Option<(std::time::Instant, u16, u16)>,
     /// What Ctrl+W/U/K cut last, for Ctrl+Y.
@@ -1121,6 +1226,7 @@ impl App {
             focus: Focus::Input,
             input: String::new(),
             cursor: 0,
+            input_epoch: 0,
             left_width: left,
             right_width: right,
             show_left: true,
@@ -1157,6 +1263,9 @@ impl App {
             completion: None,
             replying: None,
             editing: None,
+            drafts: BTreeMap::new(),
+            pending_edits: BTreeMap::new(),
+            accepted_edits: Default::default(),
             last_click: None,
             killed: String::new(),
             read_markers: true,
@@ -1297,24 +1406,68 @@ impl App {
         }
         self.chats.push(chat);
         if self.selected.is_none() {
-            self.selected = Some(self.chats.len() - 1);
+            let index = self.chats.len() - 1;
+            self.selected = Some(index);
+            self.active = Some(self.chats[index].account.clone());
+            self.restore_draft(index);
         }
         self.chats.len() - 1
     }
 
-    /// Takes a chat off the list; the selection stays near where it was.
-    pub fn remove_chat(&mut self, index: usize) {
-        if index >= self.chats.len() {
-            return;
-        }
-        self.chats.remove(index);
-        self.selected = match self.selected {
-            _ if self.chats.is_empty() => None,
-            Some(s) if s > index => Some(s - 1),
-            Some(s) if s == index => Some(index.min(self.chats.len() - 1)),
-            other => other,
+    fn park_draft(&mut self) {
+        self.input_epoch = self.input_epoch.wrapping_add(1);
+        let Some(chat) = self.current() else { return };
+        let key = (chat.account.clone(), chat.jid.clone());
+        let draft = Draft {
+            input: std::mem::take(&mut self.input),
+            cursor: std::mem::take(&mut self.cursor),
+            editing: self.editing.take(),
+            replying: self.replying.take(),
         };
+        if !draft.input.is_empty() || draft.editing.is_some() || draft.replying.is_some() {
+            self.drafts.insert(key, draft);
+        }
+        self.recall = None;
+        self.completion = None;
+        self.switcher = None;
         self.selection = None;
+        self.selecting = false;
+        self.picker = None;
+        self.reaction_details = None;
+        self.search = None;
+    }
+
+    fn restore_draft(&mut self, index: usize) {
+        let chat = &self.chats[index];
+        let key = (chat.account.clone(), chat.jid.clone());
+        let draft = self.drafts.remove(&key).unwrap_or_default();
+        self.input = draft.input;
+        self.cursor = draft.cursor;
+        self.editing = draft.editing;
+        self.replying = draft.replying;
+    }
+
+    /// Keep a neighbour selected through the ordinary selection path. A stale
+    /// numeric index could otherwise send commands from the previous account.
+    pub fn remove_chat(&mut self, index: usize) -> Vec<Action> {
+        if index >= self.chats.len() {
+            return Vec::new();
+        }
+        let current = self.selected == Some(index);
+        if current {
+            self.park_draft();
+            self.selected = None;
+        }
+        let removed = self.chats.remove(index);
+        self.history_asked.remove(&(removed.account, removed.jid));
+        self.selection = None;
+        if current && !self.chats.is_empty() {
+            return self.select(index.min(self.chats.len() - 1));
+        }
+        if let Some(selected) = self.selected.filter(|s| *s > index) {
+            self.selected = Some(selected - 1);
+        }
+        Vec::new()
     }
 
     /// Closes chat `index`: off the list, its history kept, back when someone writes. A
@@ -1343,7 +1496,7 @@ impl App {
                 room: jid,
                 nick: nick.clone(),
             }),
-            ChatKind::Direct => self.remove_chat(index),
+            ChatKind::Direct => actions.extend(self.remove_chat(index)),
         }
         actions
     }
@@ -1368,7 +1521,8 @@ impl App {
         self.typed_at = chrono::Utc::now().timestamp();
         // Some terminals type a dropped file's path in, key by key, instead of pasting
         // it: once the line is just that, it is the same offer.
-        if !self.input.starts_with("/upload")
+        if self.editing.is_none()
+            && !self.input.starts_with("/upload")
             && let Some(file) = dropped_file(&self.input)
         {
             self.input = format!("/upload {}", file.display());
@@ -1431,11 +1585,7 @@ impl App {
     pub fn on_focus(&mut self, focused: bool) -> Vec<Action> {
         self.focused = focused;
         match self.selected {
-            Some(index) if focused => {
-                self.note_new(index);
-                self.chats[index].set_unread(0);
-                self.mark_read(index)
-            }
+            Some(index) if focused => self.open_unread(index),
             _ => Vec::new(),
         }
     }
@@ -1790,6 +1940,77 @@ impl App {
         self.delivery_in(account, Some(from), id, state)
     }
 
+    /// Only the intended peer or a refusal from its domain can settle the edit.
+    pub(crate) fn pending_edit(
+        &self,
+        account: &BareJid,
+        from: Option<&BareJid>,
+        id: &str,
+        state: &Delivery,
+    ) -> Option<&PendingEdit> {
+        let pending = self.pending_edits.get(&(account.clone(), id.to_owned()))?;
+        let peer = &pending.target.chat;
+        from.is_none_or(|j| {
+            j == peer
+                || (matches!(state, Delivery::Failed(_)) && j.node().is_none() && j.domain() == peer.domain())
+        })
+        .then_some(pending)
+    }
+
+    fn settle_edit(
+        &mut self,
+        account: &BareJid,
+        from: Option<&BareJid>,
+        id: &str,
+        state: &Delivery,
+    ) -> Option<PendingEdit> {
+        let edit = self.pending_edit(account, from, id, state)?;
+        let key = (account.clone(), id.to_owned());
+        match state {
+            Delivery::Sent if !edit.accepted => {
+                self.pending_edits.get_mut(&key)?.accepted = true;
+                self.accepted_edits.push_back(key);
+                if self.accepted_edits.len() > 64
+                    && let Some(expired) = self.accepted_edits.pop_front()
+                {
+                    self.pending_edits.remove(&expired);
+                }
+                None
+            }
+            Delivery::Delivered | Delivery::Read | Delivery::Failed(_) => {
+                self.accepted_edits.retain(|k| k != &key);
+                self.pending_edits.remove(&key)
+            }
+            _ => None,
+        }
+    }
+
+    fn failed_edit(&mut self, pending: PendingEdit, why: &str) {
+        let PendingEdit { target, text, .. } = pending;
+        let key = (target.account.clone(), target.chat.clone());
+        self.status = trf!(
+            "edit not sent to {}: {why}",
+            "правка для {} не отправлена: {why}",
+            target.chat
+        );
+        let draft = Draft {
+            cursor: text.chars().count(),
+            input: text,
+            editing: Some(target),
+            replying: None,
+        };
+        let open = self
+            .current()
+            .is_some_and(|c| (c.account.clone(), c.jid.clone()) == key);
+        if open && self.input.is_empty() && self.replying.is_none() && self.editing.is_none() {
+            self.input = draft.input;
+            self.cursor = draft.cursor;
+            self.editing = draft.editing;
+        } else if !open {
+            self.drafts.entry(key).or_insert(draft);
+        }
+    }
+
     fn delivery_in(
         &mut self,
         account: &BareJid,
@@ -1802,6 +2023,32 @@ impl App {
             Some(from) if from.node().is_none() => chat.jid.domain() == from.domain() || chat.jid == *from,
             Some(from) => chat.jid == *from,
         };
+        let finished = self.settle_edit(account, from, id, &state);
+        if let (Some(pending), Delivery::Failed(why)) = (finished, &state) {
+            if let Some(line) = self
+                .chats
+                .iter_mut()
+                .find(|c| &c.account == account && c.jid == pending.target.chat)
+                .and_then(|c| {
+                    c.lines
+                        .iter_mut()
+                        .find(|l| l.outgoing && l.correction_id.as_deref() == Some(id))
+                })
+            {
+                let old = &pending.previous;
+                line.text.clone_from(&old.text);
+                line.encrypted = old.encrypted;
+                line.untrusted = old.untrusted;
+                line.edited = old.edited;
+                line.shared_file = old.shared_file;
+                line.media.clone_from(&old.media);
+                line.reply_to.clone_from(&old.reply_to);
+                line.delivery.clone_from(&old.delivery);
+                line.correction_id.clone_from(&old.correction_id);
+            }
+            self.failed_edit(pending, why);
+            return None;
+        }
         let mut found = None;
         for chat in self
             .chats
@@ -1811,7 +2058,7 @@ impl App {
             if chat
                 .lines
                 .iter()
-                .any(|l| l.outgoing && l.id.as_deref() == Some(id))
+                .any(|l| l.outgoing && l.delivery_id() == Some(id))
             {
                 found = Some(chat.jid.clone());
             }
@@ -1819,7 +2066,7 @@ impl App {
                 .lines
                 .iter_mut()
                 .rev()
-                .filter(|l| l.outgoing && l.id.as_deref() == Some(id))
+                .filter(|l| l.outgoing && l.delivery_id() == Some(id))
             {
                 let later = match (&line.delivery, &state) {
                     (_, Delivery::Failed(_)) => true,
@@ -1838,7 +2085,7 @@ impl App {
                 && let Some(upto) = chat
                     .lines
                     .iter()
-                    .rposition(|l| l.outgoing && l.id.as_deref() == Some(id))
+                    .rposition(|l| l.outgoing && l.delivery_id() == Some(id))
             {
                 for line in chat.lines[..upto].iter_mut().filter(|l| l.outgoing) {
                     if matches!(line.delivery, Some(Delivery::Sent | Delivery::Delivered)) {
@@ -1850,14 +2097,59 @@ impl App {
         found
     }
 
-    /// What is owed now that chat `index` is in sight: the sender's read marker (if
-    /// those are on), and one's own other clients' note of it, which is always kept.
-    fn mark_read(&mut self, index: usize) -> Vec<Action> {
-        // Not in front, not read: it waits until the window is back.
-        if !self.focused {
+    fn at_tail(&self, index: usize) -> bool {
+        let chat = &self.chats[index];
+        self.focused
+            && self.selected == Some(index)
+            && chat.scroll == 0
+            && !chat.has_newer
+            && chat.unread_page == UnreadPage::Idle
+            && self.settings.is_none()
+            && self.keys.is_none()
+            && self.services.is_none()
+            && self.file_save.is_none()
+            && self.recorder.is_none()
+            && self.search.is_none()
+            && self.emoji.is_none()
+            && self.reaction_details.is_none()
+    }
+
+    /// The selected chat may be showing old history, even while the terminal is focused.
+    pub fn read_if_visible(&mut self, index: usize) -> Vec<Action> {
+        if !self.at_tail(index) {
             return Vec::new();
         }
+        self.chats[index].set_unread(0);
         self.read_through_latest(index)
+    }
+
+    fn open_unread(&mut self, index: usize) -> Vec<Action> {
+        if self.chats[index].unread_page == UnreadPage::Failed {
+            self.chats[index].unread_page = UnreadPage::Idle;
+        }
+        if !self.at_tail(index) {
+            return Vec::new();
+        }
+        self.note_new(index);
+        let chat = &mut self.chats[index];
+        if chat.unread > 0 && chat.new_since.is_none() && !chat.lines.is_empty() {
+            chat.unread_page = UnreadPage::Loading;
+            return vec![Action::Jump {
+                opening: chat.opening,
+                account: chat.account.clone(),
+                chat: chat.jid.clone(),
+                room: chat.is_room(),
+                at: 0,
+                rowid: None,
+                unread: Some(chat.unread),
+            }];
+        }
+        // Opening at the divider can leave the last unread below the viewport.
+        // Once the terminal is laid out, let the completed frame decide.
+        if chat.jump_to.is_some() && !self.areas.message_lines.is_empty() && chat.unread > 1 {
+            return Vec::new();
+        }
+        self.read_if_visible(index)
     }
 
     /// Explicitly acknowledge a chat without opening it or disturbing the draft.
@@ -1878,6 +2170,8 @@ impl App {
             self.local_reads.insert(
                 (chat.account.clone(), chat.jid.clone()),
                 omtalk_store::ReadPoint {
+                    rowid: line.rowid,
+                    nick: chat.is_room().then(|| line.who.clone()),
                     at: line.at,
                     id: line.id.clone(),
                     archive_id: line.archive_id.clone(),
@@ -1938,9 +2232,7 @@ impl App {
                 }
             }
             if self.selected == Some(index) && self.focused && chat.unread > 0 {
-                self.note_new(index);
-                self.chats[index].set_unread(0);
-                actions.extend(self.mark_read(index));
+                actions.extend(self.open_unread(index));
             }
         }
         actions
@@ -1969,20 +2261,20 @@ impl App {
                 state: ChatState::Paused,
             });
         }
-        // The chat left is read: its "new" line goes.
+        if self.selected != Some(index) {
+            self.park_draft();
+            self.restore_draft(index);
+        }
+        // The divider is only displayed on the current visit.
         if let Some(left) = self.selected.filter(|&s| s != index) {
             self.chats[left].new_since = None;
         }
-        if self.focused {
-            self.note_new(index);
-        }
         self.selected = Some(index);
         self.active = Some(self.chats[index].account.clone());
-        actions.extend(self.mark_read(index));
+        actions.extend(self.open_unread(index));
         actions.extend(self.ask_avatar(index));
         actions.extend(self.ask_history(index));
         let chat = &mut self.chats[index];
-        chat.set_unread(0);
         // A room's pane lists its members who are away: read afresh on opening.
         if chat.is_room() {
             actions.push(Action::Members {
@@ -2002,6 +2294,7 @@ impl App {
             let account = chat.account.clone();
             let peer = chat.jid.clone();
             actions.push(Action::Devices {
+                opening: chat.opening,
                 account: account.clone(),
                 jid: peer.clone(),
             });
@@ -2032,10 +2325,13 @@ impl App {
 
     pub fn push(&mut self, index: usize, line: Line) {
         // In the open chat but with the window behind, it is still unread.
-        let seen = self.selected == Some(index) && self.focused;
+        let seen = self.at_tail(index);
         let chat = &mut self.chats[index];
         if !seen && !line.notice && !line.outgoing {
             chat.unread += 1;
+        }
+        if chat.has_newer && !line.notice && !line.outgoing {
+            return;
         }
         chat.lines.push(line);
     }
@@ -2044,13 +2340,16 @@ impl App {
     /// first), and the chat cut to its newest [`SHOWN`]: a long absence is kept whole in
     /// the store and comes back from there on scrolling up, not all at once.
     fn push_archived(&mut self, index: usize, line: Line) {
-        let seen = self.selected == Some(index) && self.focused;
+        let seen = self.at_tail(index);
         let chat = &mut self.chats[index];
         // The archive comes oldest first: while the message another client read up to
         // has not come, what comes is before it, read there, not new.
         let read_elsewhere = chat.read_mark.is_some() && !chat.read_mark_here;
         if !seen && !line.notice && !line.outgoing && !read_elsewhere {
             chat.unread += 1;
+        }
+        if chat.has_newer && !line.notice && !line.outgoing {
+            return;
         }
         let at = chat
             .lines
@@ -2081,15 +2380,22 @@ impl App {
             return false;
         };
         let outgoing = message.direction == Direction::Outgoing;
+        let incoming_author = crate::readers::author_ids(message);
         let Some(line) = chat.lines.iter_mut().find(|line| {
             line.outgoing == outgoing
                 && !line.notice
-                && (message
-                    .archive_id
-                    .as_ref()
-                    .is_some_and(|id| line.archive_id.as_ref() == Some(id))
-                    || (message.id.as_ref().is_some_and(|id| line.id.as_ref() == Some(id))
-                        && message.nick.as_ref().is_none_or(|nick| &line.who == nick)))
+                && match (&message.archive_id, &line.archive_id) {
+                    (Some(a), Some(b)) if !a.is_empty() && !b.is_empty() => a == b,
+                    _ => {
+                        message
+                            .id
+                            .as_ref()
+                            .is_some_and(|id| !id.is_empty() && line.id.as_ref() == Some(id))
+                            && message.nick.as_ref().is_none_or(|nick| {
+                                same_author(&incoming_author, &line.author_ids, nick == &line.who)
+                            })
+                    }
+                }
         }) else {
             return false;
         };
@@ -2099,7 +2405,7 @@ impl App {
         if line.id.is_none() {
             line.id = message.id.clone();
         }
-        line.author_ids.extend(crate::readers::author_ids(message));
+        line.author_ids.extend(incoming_author);
         true
     }
 
@@ -2116,7 +2422,11 @@ impl App {
                 .find(|c| &c.account == account && c.jid == message.peer)
                 .into_iter()
                 .flat_map(|c| &mut c.lines)
-                .find(|l| l.outgoing && l.id.as_ref() == Some(id))
+                .find(|l| {
+                    l.outgoing
+                        && l.id.as_ref() == Some(id)
+                        && !matches!((&l.archive_id,&message.archive_id),(Some(a),Some(b)) if a!=b)
+                })
         {
             line.echoed = true;
             line.author_ids.extend(crate::readers::author_ids(message));
@@ -2185,9 +2495,8 @@ impl App {
         line.reply_to = message.reply_to.clone();
         line.archive_id = message.archive_id.clone();
         line.author_ids = crate::readers::author_ids(message);
-        if message.direction == Direction::Incoming {
-            line.id = message.id.clone();
-        }
+        // Carbon copies from our other devices are eligible for /edit too.
+        line.id = message.id.clone();
         if message.at.is_some() {
             self.push_archived(index, line);
         } else {
@@ -2216,7 +2525,7 @@ impl App {
                 }
             }
             if self.selected == Some(index) {
-                return self.mark_read(index);
+                return self.read_if_visible(index);
             }
         }
         Vec::new()
@@ -2265,6 +2574,7 @@ impl App {
             Some(index) if index < self.chats.len() => self.push(
                 index,
                 Line {
+                    rowid: None,
                     at,
                     who: String::new(),
                     text,
@@ -2283,6 +2593,7 @@ impl App {
                     shared_file: false,
                     id: None,
                     delivery: None,
+                    correction_id: None,
                 },
             ),
             _ => self.status = text,
@@ -2290,6 +2601,15 @@ impl App {
     }
 
     pub fn on_key(&mut self, key: KeyEvent) -> Vec<Action> {
+        self.input_epoch = self.input_epoch.wrapping_add(1);
+        if key.code == KeyCode::Char('v')
+            && key.modifiers.contains(KeyModifiers::CONTROL)
+            && (self.settings.as_ref().is_some_and(|s| s.editing.is_some())
+                || self.services.as_ref().is_some_and(|s| s.form.is_some())
+                || self.emoji.is_some())
+        {
+            return vec![Action::PasteClipboard];
+        }
         // Quitting is global: a dialog must not swallow the configured quit key.
         if key.code == KeyCode::Char('q')
             && !self.modifier.is_empty()
@@ -2362,9 +2682,10 @@ impl App {
             }
         }
         let before = self.input.clone();
+        let selection = self.selected;
         let mut actions = self.handle_key(key);
-        if self.input != before {
-            if self.input == ":" && before.is_empty() {
+        if self.input != before && self.selected == selection {
+            if self.editing.is_none() && self.input == ":" && before.is_empty() {
                 self.switcher = Some(0);
             } else if self.switcher.is_some() {
                 self.switcher = if self.input.starts_with(':') && !self.input.starts_with("::") {
@@ -2487,7 +2808,9 @@ impl App {
         if self.focus == Focus::Input
             && key.code == KeyCode::End
             && key.modifiers.is_empty()
-            && self.current().is_some_and(|chat| chat.scroll > 0)
+            && self
+                .current()
+                .is_some_and(|chat| chat.scroll > 0 || chat.has_newer || chat.unread_page != UnreadPage::Idle)
         {
             return self.chat_end();
         }
@@ -2713,7 +3036,8 @@ impl App {
             .lines
             .iter()
             .rev()
-            .find(|l| l.outgoing && !l.notice && l.media.is_none() && l.id.is_some());
+            .find(|l| l.outgoing && !l.notice)
+            .filter(|l| !l.shared_file && l.media.as_ref().is_none_or(|m| m.preview) && l.id.is_some());
         let Some(line) = last else {
             self.status = tr!("nothing of yours to correct here", "здесь нечего исправить").into();
             return;
@@ -2755,8 +3079,18 @@ impl App {
         });
         match line {
             Some(line) => {
-                line.text = text.clone();
-                line.edited = true;
+                line.replace_body(
+                    text,
+                    message.encrypted,
+                    message.untrusted,
+                    message.shared_file,
+                    self.config_ui.image_links,
+                );
+                line.reply_to.clone_from(&message.reply_to);
+                if outgoing && line.correction_id != message.id {
+                    line.correction_id = message.id.clone();
+                    line.delivery = Some(Delivery::Sent);
+                }
                 true
             }
             None => false,
@@ -3014,6 +3348,7 @@ impl App {
                 _ => None,
             },
         });
+        self.editing = None;
         self.replying = Some(Replying {
             account: chat_ref.account.clone(),
             chat: chat_ref.jid.clone(),
@@ -3153,13 +3488,20 @@ impl App {
             return Vec::new();
         }
         // Kept for ↑, once: the same line twice in a row is one entry.
-        self.remember_input(input.trim().to_owned());
-        let escaped = input.starts_with("//") || input.starts_with("::");
+        let literal = self.editing.is_some();
+        let remembered = input.trim();
+        // Recalling a correction later must not turn a literal command into an action.
+        self.remember_input(if literal && remembered.starts_with(['/', ':']) {
+            format!("{}{}", &remembered[..1], remembered)
+        } else {
+            remembered.to_owned()
+        });
+        let escaped = !literal && (input.starts_with("//") || input.starts_with("::"));
         if escaped {
             input.remove(0);
         }
         // "/me waves" is a message, sent as it is (XEP-0245); other "/…" are commands.
-        if !escaped && input.trim_start().starts_with('/') && !is_action(input.trim_start()) {
+        if !literal && !escaped && input.trim_start().starts_with('/') && !is_action(input.trim_start()) {
             self.refused = false;
             let actions = self.command(input.trim());
             if self.refused {
@@ -3222,6 +3564,7 @@ impl App {
             });
         }
         line.id = Some(id);
+        line.shared_file = true;
         line.delivery = Some(Delivery::Uploading(0));
         self.chats[index].scroll = 0;
         self.push(index, line);
@@ -3254,9 +3597,37 @@ impl App {
         }
     }
 
+    /// Commands that contain their own message never consume the destination's draft.
+    pub fn send_standalone(&mut self, index: usize, text: String) -> Vec<Action> {
+        let replying = self.replying.take();
+        let editing = self.editing.take();
+        let actions = self.send_to(index, text);
+        self.replying = replying;
+        self.editing = editing;
+        actions
+    }
+
     /// Sends `text` to chat `index`: its line shows at once, as being sent.
     pub fn send_to(&mut self, index: usize, text: String) -> Vec<Action> {
         let chat = &mut self.chats[index];
+        if self
+            .editing
+            .as_ref()
+            .is_some_and(|e| e.account != chat.account || e.chat != chat.jid)
+            || self
+                .replying
+                .as_ref()
+                .is_some_and(|r| r.account != chat.account || r.chat != chat.jid)
+        {
+            self.status = tr!(
+                "draft belongs to another chat",
+                "черновик относится к другому чату"
+            )
+            .into();
+            self.cursor = text.chars().count();
+            self.input = text;
+            return Vec::new();
+        }
         if chat.kind == ChatKind::Server {
             self.status = tr!("only commands here", "здесь только команды").into();
             return Vec::new();
@@ -3265,21 +3636,53 @@ impl App {
         let id = omtalk_xmpp::receipts::new_id();
         // The message itself says "active" now.
         self.typing_out = None;
-        if let Some(editing) = self
-            .editing
-            .take()
-            .filter(|e| e.account == chat.account && e.chat == chat.jid)
-        {
+        if let Some(editing) = self.editing.take() {
             // The line changes where it is; the correction goes as a message of its own.
-            if let Some(line) = chat
+            let Some(line) = chat
                 .lines
                 .iter_mut()
                 .rev()
-                .find(|l| l.outgoing && l.id.as_deref() == Some(editing.id.as_str()))
-            {
-                line.text = text.clone();
-                line.edited = true;
+                .find(|l| l.outgoing && l.id.as_ref() == Some(&editing.id))
+                .filter(|l| {
+                    l.text == editing.was
+                        && !self.pending_edits.values().any(|p| {
+                            !p.accepted
+                                && p.target.account == editing.account
+                                && p.target.chat == editing.chat
+                                && p.target.id == editing.id
+                        })
+                })
+            else {
+                self.status = tr!(
+                    "message changed or edit still pending",
+                    "сообщение изменилось или предыдущая правка ещё отправляется"
+                )
+                .into();
+                self.editing = Some(editing);
+                self.cursor = text.chars().count();
+                self.input = text;
+                return Vec::new();
+            };
+            // An older version can no longer roll back this one.
+            if let Some(previous_id) = &line.correction_id {
+                let key = (chat.account.clone(), previous_id.clone());
+                self.pending_edits.remove(&key);
+                self.accepted_edits.retain(|k| k != &key);
             }
+            self.pending_edits.insert(
+                (chat.account.clone(), id.clone()),
+                PendingEdit {
+                    accepted: false,
+                    target: editing.clone(),
+                    previous: line.clone(),
+                    text: text.clone(),
+                    encrypted: chat.omemo,
+                },
+            );
+            line.replace_body(&text, chat.omemo, false, false, self.config_ui.image_links);
+            line.reply_to = None;
+            line.correction_id = Some(id.clone());
+            line.delivery = Some(Delivery::Sending);
             return vec![Action::Send {
                 account: chat.account.clone(),
                 to: chat.jid.clone(),
@@ -3432,7 +3835,7 @@ impl App {
                     .map(|(_, text)| text.trim())
                     .unwrap_or_default();
                 if !text.is_empty() {
-                    actions.extend(self.send_to(index, text.to_owned()));
+                    actions.extend(self.send_standalone(index, text.to_owned()));
                 }
                 return actions;
             }
@@ -3471,6 +3874,9 @@ impl App {
                 Ok(vec![Action::AddContact { account, jid, name }])
             }
             ("/accept", Some(jid)) => Ok(vec![Action::Accept { account, jid }]),
+            ("/remove", _) if args.len() > 1 || (!args.is_empty() && jid(0).is_none()) => {
+                Err(tr!("usage: /remove [JID]", "пример: /remove [АДРЕС]").into())
+            }
             ("/remove", Some(jid)) => Ok(vec![Action::RemoveContact { account, jid }]),
             // Without an address: the contact of the open chat.
             ("/remove", None) if explicit.is_some() => Err(tr!(
@@ -3492,6 +3898,7 @@ impl App {
             ("/refuse", Some(jid)) => Ok(vec![Action::Refuse { account, jid }]),
             ("/devices", _) => match self.current() {
                 Some(chat) if !chat.is_room() => Ok(vec![Action::Devices {
+                    opening: chat.opening,
                     account: chat.account.clone(),
                     jid: chat.jid.clone(),
                 }]),
@@ -3800,6 +4207,23 @@ impl App {
     /// Pasted text goes in at the cursor as it is, line breaks included; in the services
     /// window's form, into the field being edited, on one line.
     pub fn on_paste(&mut self, text: &str) -> Vec<Action> {
+        self.input_epoch = self.input_epoch.wrapping_add(1);
+        if let Some(settings) = self.settings.as_mut() {
+            if let Some((value, cursor)) = settings.editing.as_mut() {
+                let at = value.char_indices().nth(*cursor).map_or(value.len(), |(i, _)| i);
+                let pasted: String = text.chars().filter(|c| !c.is_control()).collect();
+                value.insert_str(at, &pasted);
+                *cursor += pasted.chars().count();
+            }
+            return Vec::new();
+        }
+        if self.keys.is_some()
+            || self.recorder.is_some()
+            || self.search.is_some()
+            || self.reaction_details.is_some()
+        {
+            return Vec::new();
+        }
         if self.file_save.is_some() {
             self.save_file_paste(text);
             return Vec::new();
@@ -3819,16 +4243,32 @@ impl App {
     fn paste(&mut self, text: &str) -> Vec<Action> {
         let text = text.replace("\r\n", "\n").replace('\r', "\n");
         if let Some(services) = self.services.as_mut() {
-            for c in text.chars() {
-                let c = if c == '\n' { ' ' } else { c };
-                services.on_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+            if !services.loading
+                && let Some(form) = services
+                    .form
+                    .as_mut()
+                    .filter(|f| !f.finished() && f.button.is_none())
+                && let Some(field) = form.fields.get_mut(form.focus).filter(|f| f.editable())
+                && matches!(
+                    field.kind,
+                    xmpp_parsers::data_forms::FieldType::TextSingle
+                        | xmpp_parsers::data_forms::FieldType::TextPrivate
+                        | xmpp_parsers::data_forms::FieldType::TextMulti
+                        | xmpp_parsers::data_forms::FieldType::JidSingle
+                        | xmpp_parsers::data_forms::FieldType::JidMulti
+                )
+            {
+                field
+                    .value
+                    .extend(text.chars().map(|c| if c.is_control() { ' ' } else { c }));
             }
             return Vec::new();
         }
         self.focus = Focus::Input;
         self.completion = None;
         // A file dropped on the terminal arrives as its path: offer to send it.
-        if self.input.is_empty()
+        if self.editing.is_none()
+            && self.input.is_empty()
             && let Some(file) = dropped_file(&text)
         {
             self.input = format!("/upload {}", file.display());
@@ -4139,6 +4579,7 @@ impl App {
         }
         let key = (chat.account.clone(), chat.jid.clone());
         self.history_asked.insert(key.clone()).then_some(Action::History {
+            opening: chat.opening,
             account: key.0,
             peer: key.1,
         })
@@ -4763,7 +5204,9 @@ impl App {
             .into_iter()
             .find_map(|(entry, _)| match entry {
                 Entry::Chat(index)
-                    if self.chats[index].unread > 0 && self.chats[index].kind != ChatKind::Server =>
+                    if Some(index) != self.selected
+                        && self.chats[index].unread > 0
+                        && self.chats[index].kind != ChatKind::Server =>
                 {
                     Some(index)
                 }
@@ -4958,11 +5401,24 @@ impl App {
     }
 
     fn chat_end(&mut self) -> Vec<Action> {
+        self.selection = None;
         if let Some(chat) = self.current_mut() {
             chat.scroll = 0;
             chat.jump_to = None;
+            chat.jump_rowid = None;
+            chat.unread_page = UnreadPage::Idle;
+            if chat.has_newer {
+                // Supersede an outstanding PageDown. Its result has an anchor.
+                chat.newer_loading = false;
+                return vec![Action::Newer {
+                    opening: chat.opening,
+                    account: chat.account.clone(),
+                    chat: chat.jid.clone(),
+                    room: chat.is_room(),
+                    after: None,
+                }];
+            }
         }
-        self.selection = None;
         Vec::new()
     }
 
@@ -4972,9 +5428,18 @@ impl App {
             return Vec::new();
         };
         chat.scroll = chat.scroll.saturating_add_signed(by);
-        // Up past the oldest shown: the ones before it.
         if by > 0 && top_shown {
             return self.ask_older();
+        }
+        if by < 0 && chat.scroll == 0 && chat.has_newer && !chat.newer_loading {
+            chat.newer_loading = true;
+            return vec![Action::Newer {
+                opening: chat.opening,
+                account: chat.account.clone(),
+                chat: chat.jid.clone(),
+                room: chat.is_room(),
+                after: chat.lines.iter().rev().find_map(|l| Some((l.at, l.rowid?))),
+            }];
         }
         Vec::new()
     }
@@ -4998,16 +5463,21 @@ impl App {
         let Some(found) = search.found.as_ref().and_then(|f| f.get(index)) else {
             return Vec::new();
         };
-        let room = self
+        let Some(chat) = self
             .chats
             .iter()
             .find(|c| c.account == search.account && c.jid == search.chat)
-            .is_some_and(|c| c.is_room());
+        else {
+            return Vec::new();
+        };
         vec![Action::Jump {
+            opening: chat.opening,
             account: search.account,
             chat: search.chat,
-            room,
+            room: chat.is_room(),
             at: found.at,
+            rowid: found.rowid,
+            unread: None,
         }]
     }
 
@@ -5047,12 +5517,16 @@ impl App {
         };
         let chat = &mut self.chats[index];
         chat.lines = lines;
+        chat.newer_loading = false;
+        chat.jump_rowid = None;
         chat.scroll = 0;
         chat.older_loading = false;
         chat.older_done = false;
         chat.older_before = None;
         chat.jump_to = Some(at);
-        self.focus = Focus::Messages;
+        if self.selected == Some(index) && chat.unread_page != UnreadPage::Loading {
+            self.focus = Focus::Messages;
+        }
     }
 
     /// Opens chat `index` by hand (`/msg`, a click on someone): shown, and no longer
@@ -5077,10 +5551,16 @@ impl App {
             chat.older_loading = true;
             let oldest_archived = chat.lines.iter().find_map(|l| l.archive_id.clone());
             return vec![Action::Older {
+                opening: chat.opening,
                 account: chat.account.clone(),
                 chat: chat.jid.clone(),
                 room: chat.is_room(),
                 have: chat.lines.iter().filter(|l| !l.notice).count(),
+                anchor: chat
+                    .lines
+                    .iter()
+                    .find(|l| !l.notice)
+                    .and_then(|l| Some((l.at, l.rowid?))),
                 before: chat.older_before.clone().or(oldest_archived),
             }];
         }
@@ -5115,20 +5595,22 @@ impl App {
             let existing = chat.lines.iter_mut().chain(older.iter_mut()).find(|kept| {
                 !kept.notice
                     && !line.notice
-                    && (line
-                        .archive_id
-                        .as_deref()
-                        .filter(|id| !id.is_empty())
-                        .is_some_and(|id| kept.archive_id.as_deref() == Some(id))
-                        || (line.outgoing == kept.outgoing
-                            && (!room || line.who == kept.who)
-                            && line
-                                .id
-                                .as_deref()
-                                .filter(|id| !id.is_empty())
-                                .is_some_and(|id| kept.id.as_deref() == Some(id))))
+                    && match (&line.archive_id, &kept.archive_id, line.rowid, kept.rowid) {
+                        (Some(a), Some(b), _, _) if !a.is_empty() && !b.is_empty() => a == b,
+                        (_, _, Some(a), Some(b)) => a == b,
+                        _ => {
+                            line.outgoing == kept.outgoing
+                                && (!room
+                                    || same_author(&line.author_ids, &kept.author_ids, line.who == kept.who))
+                                && line
+                                    .id
+                                    .as_ref()
+                                    .is_some_and(|id| !id.is_empty() && kept.id.as_ref() == Some(id))
+                        }
+                    }
             });
             if let Some(existing) = existing {
+                existing.rowid = existing.rowid.or(line.rowid);
                 if existing.id.is_none() {
                     existing.id = line.id;
                 }
@@ -5176,6 +5658,9 @@ impl App {
     }
 
     pub fn on_mouse(&mut self, mouse: MouseEvent) -> Vec<Action> {
+        if matches!(mouse.kind, MouseEventKind::Down(_)) {
+            self.input_epoch = self.input_epoch.wrapping_add(1);
+        }
         let (x, y) = (mouse.column, mouse.row);
         let inside = |r: Rect| x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height;
         let inside_opt = |r: Option<Rect>| r.is_some_and(inside);
@@ -6235,7 +6720,11 @@ mod tests {
         );
         assert!(app.visible_chats().contains(&folder));
         assert!(app.collapsed.contains(&Group::Account(work.clone())));
-        assert_eq!((&*app.input, app.cursor), ("draft", 2));
+        assert_eq!(
+            (&*app.input, app.cursor),
+            ("", 0),
+            "the draft stays with its chat"
+        );
         app.on_key(jump);
         assert_eq!(app.selected, Some(loose));
         app.on_key(jump);
@@ -6244,6 +6733,7 @@ mod tests {
         assert!(app.visible_chats().contains(&other));
         app.on_key(jump);
         assert_eq!(app.selected, Some(server), "no unread: return to origin");
+        assert_eq!((&*app.input, app.cursor), ("draft", 2));
         app.on_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
         assert_eq!(app.cursor, 0, "Ctrl+A retains shell editing");
     }
@@ -6359,7 +6849,7 @@ mod tests {
         );
         let actions = app.command("/keys --account me@work.org friend@home.org");
         assert!(
-            matches!(&actions[..], [Action::Keys(crate::keys::Request::Load { account, peer: Some(peer) })] if *account == work && *peer == jid("friend@home.org"))
+            matches!(&actions[..], [Action::Keys(crate::keys::Request { account, peer: Some(peer), operation: crate::keys::Operation::Load, .. })] if *account == work && *peer == jid("friend@home.org"))
         );
         app.command("/services --account me@work.org muc.home.org");
         let services = app.services.as_ref().unwrap();

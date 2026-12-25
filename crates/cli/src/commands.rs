@@ -105,8 +105,9 @@ pub async fn run(omemo: &Omemo, account: &Account, command: Command) {
             Err(e) => show::error(&format!("accepting {jid} failed: {e}")),
         },
         Command::Refuse { jid } => match account.refuse_contact(&jid).await {
-            Ok(()) => show::info(&format!("{jid} may not see your status")),
-            Err(e) => show::error(&format!("refusing {jid} failed: {e}")),
+            Ok(()) => show::info(&format!("subscription refusal sent to {jid}")),
+            Err(omtalk_xmpp::Error::Queued) => show::info(&format!("subscription refusal for {jid} queued")),
+            Err(e) => show::error(&format!("subscription refusal for {jid} not confirmed: {e}")),
         },
         Command::Help => println!("{HELP}"),
         Command::Quit => {}

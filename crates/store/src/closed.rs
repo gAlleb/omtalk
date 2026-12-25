@@ -65,6 +65,8 @@ mod tests {
                 .is_empty()
         );
         let message = StoredMessage {
+            rowid: None,
+            correction_id: None,
             chat: bob.clone(),
             sender: bob.clone(),
             nick: None,

@@ -18,11 +18,13 @@ pub enum Request {
         form: Option<DataForm>,
     },
     Browse {
+        token: String,
         account: BareJid,
         jid: Jid,
         node: Option<String>,
     },
     Execute {
+        token: String,
         account: BareJid,
         jid: Jid,
         node: String,
@@ -102,7 +104,8 @@ impl FormState {
 
 pub struct Services {
     pub room: bool,
-    pub room_request: Option<String>,
+    /// The command endpoint can differ from the address being browsed.
+    pending: Option<(String, Jid)>,
     pub room_target: Option<BareJid>,
     pub room_nick: Option<String>,
     pub account: BareJid,
@@ -126,14 +129,16 @@ pub const LISTING_BUTTONS: usize = 3;
 
 impl Services {
     pub fn open(account: BareJid, jid: Jid) -> (Self, Request) {
+        let token = omtalk_xmpp::receipts::new_id();
         let request = Request::Browse {
+            token: token.clone(),
             account: account.clone(),
             jid: jid.clone(),
             node: None,
         };
         let services = Self {
             room: false,
-            room_request: None,
+            pending: Some((token, jid.clone())),
             room_target: None,
             room_nick: None,
             account,
@@ -153,9 +158,19 @@ impl Services {
     pub fn room(account: BareJid, room: BareJid) -> Self {
         let (mut services, _) = Self::open(account, room.clone().into());
         services.room = true;
+        services.pending = None;
         services.listing = Some(crate::room_admin::listing(&room));
         services.loading = false;
         services
+    }
+
+    pub fn accepts(&self, token: &str, account: &BareJid, jid: &Jid) -> bool {
+        self.loading
+            && &self.account == account
+            && self
+                .pending
+                .as_ref()
+                .is_some_and(|(id, target)| id == token && target == jid)
     }
 
     /// Where "back" leads from the first place: for a biboumi channel, its IRC server,
@@ -176,6 +191,7 @@ impl Services {
         if &self.jid != jid || &self.node != node {
             return; // an answer for a place we have left
         }
+        self.pending = None;
         self.loading = false;
         match listing {
             Ok(listing) => {
@@ -189,6 +205,7 @@ impl Services {
 
     /// The answer to a command step.
     pub fn stepped(&mut self, jid: Jid, title: String, step: Result<CommandStep, String>) {
+        self.pending = None;
         self.loading = false;
         match step {
             Ok(step) => {
@@ -277,6 +294,9 @@ impl Services {
 
     /// Opens the row under the cursor: an address or node is browsed, a command run.
     pub fn enter(&mut self) -> Outcome {
+        if self.loading {
+            return Outcome::Stay;
+        }
         let Some(listing) = &self.listing else {
             return Outcome::Stay;
         };
@@ -297,7 +317,7 @@ impl Services {
         };
         if self.room {
             let token = omtalk_xmpp::receipts::new_id();
-            self.room_request = Some(token.clone());
+            self.pending = Some((token.clone(), self.jid.clone()));
             self.node = Some(node.clone());
             self.loading = true;
             self.problem = None;
@@ -313,8 +333,11 @@ impl Services {
             );
         }
         self.loading = true;
+        let token = omtalk_xmpp::receipts::new_id();
+        self.pending = Some((token.clone(), command.jid.clone()));
         Outcome::Request(
             Request::Execute {
+                token,
                 account: self.account.clone(),
                 jid: command.jid.clone(),
                 node,
@@ -341,7 +364,7 @@ impl Services {
 
     pub fn reload(&mut self) -> Outcome {
         if self.room {
-            self.room_request = None;
+            self.pending = None;
             self.node = None;
             self.form = None;
             self.problem = None;
@@ -351,8 +374,11 @@ impl Services {
         }
         self.loading = true;
         self.problem = None;
+        let token = omtalk_xmpp::receipts::new_id();
+        self.pending = Some((token.clone(), self.jid.clone()));
         Outcome::Request(
             Request::Browse {
+                token,
                 account: self.account.clone(),
                 jid: self.jid.clone(),
                 node: self.node.clone(),
@@ -467,7 +493,7 @@ impl Services {
 
     /// A step on the open form: its values go with it, except when cancelling.
     pub fn act(&mut self, action: CommandAction) -> Outcome {
-        if self.room && self.loading && action != CommandAction::Cancel {
+        if self.loading && action != CommandAction::Cancel {
             return Outcome::Stay;
         }
         let Some(form) = &self.form else {
@@ -476,7 +502,7 @@ impl Services {
         let filled = (action != CommandAction::Cancel).then(|| submission(form));
         if self.room {
             if action == CommandAction::Cancel {
-                self.room_request = None;
+                self.pending = None;
                 self.form = None;
                 self.node = None;
                 self.loading = false;
@@ -486,7 +512,7 @@ impl Services {
             let node = form.step.node.clone();
             let title = form.title.clone();
             let token = omtalk_xmpp::receipts::new_id();
-            self.room_request = Some(token.clone());
+            self.pending = Some((token.clone(), self.jid.clone()));
             self.loading = true;
             return Outcome::Request(
                 Request::Room {
@@ -499,7 +525,9 @@ impl Services {
                 title,
             );
         }
+        let token = omtalk_xmpp::receipts::new_id();
         let request = Request::Execute {
+            token: token.clone(),
             account: self.account.clone(),
             jid: form.jid.clone(),
             node: form.step.node.clone(),
@@ -510,7 +538,10 @@ impl Services {
         let title = form.title.clone();
         if action == CommandAction::Cancel {
             self.form = None;
+            self.pending = None;
+            self.loading = false;
         } else {
+            self.pending = Some((token, form.jid.clone()));
             self.loading = true;
         }
         Outcome::Request(request, title)
@@ -711,7 +742,7 @@ mod tests {
             "no double submit while waiting"
         );
         assert!(matches!(services.act(CommandAction::Cancel), Outcome::Stay));
-        assert!(services.room_request.is_none() && services.form.is_none());
+        assert!(services.pending.is_none() && services.form.is_none());
     }
 
     fn key(code: KeyCode) -> KeyEvent {
@@ -855,6 +886,39 @@ mod tests {
     }
 
     #[test]
+    fn paste_into_a_form_skips_hidden_fields_without_shifting_the_target() {
+        let mut service = services();
+        service.stepped(
+            "example.org".parse().unwrap(),
+            "Add user".into(),
+            Ok(step(Some(form()), CommandStatus::Executing)),
+        );
+        let mut app = crate::app::App::new(
+            vec![service.account.clone()],
+            crate::config::Modifier::Ctrl,
+            26,
+            30,
+        );
+        app.services = Some(service);
+        app.on_paste("first@example.org");
+        app.on_key(key(KeyCode::Tab));
+        app.on_paste("second");
+        app.on_key(key(KeyCode::Tab));
+        app.on_paste(" ");
+        let fields = &app.services.as_ref().unwrap().form.as_ref().unwrap().fields;
+        assert_eq!(
+            fields.iter().find(|f| f.label == "Account").unwrap().value,
+            "first@example.org"
+        );
+        assert_eq!(
+            fields.iter().find(|f| f.label == "Password").unwrap().value,
+            "second"
+        );
+        assert_eq!(fields.iter().find(|f| f.label == "Notify").unwrap().value, "0");
+        assert!(app.input.is_empty());
+    }
+
+    #[test]
     fn a_command_runs_and_its_form_goes_back_filled() {
         let mut services = services();
         services.on_key(key(KeyCode::Down));
@@ -919,6 +983,35 @@ mod tests {
         assert_eq!(value("password"), ["секрет"]);
         assert_eq!(value("notify"), ["1"]);
         assert_eq!(value("role"), ["admin"]);
+    }
+
+    #[test]
+    fn only_the_current_command_endpoint_can_answer_and_cancel_invalidates_it() {
+        let mut services = services();
+        let endpoint: Jid = "commands.example.org".parse().unwrap();
+        services.listing.as_mut().unwrap().commands[0].jid = endpoint.clone();
+        services.cursor = 1;
+        let Outcome::Request(Request::Execute { token, .. }, _) = services.enter() else {
+            panic!("run the selected command")
+        };
+        assert!(services.accepts(&token, &services.account, &endpoint));
+        assert!(!services.accepts(&token, &services.account, &services.jid));
+        assert_eq!(services.enter(), Outcome::Stay);
+        services.stepped(
+            endpoint.clone(),
+            "Add user".into(),
+            Ok(step(Some(form()), CommandStatus::Executing)),
+        );
+        let Outcome::Request(Request::Execute { token: next, .. }, _) = services.act(CommandAction::Complete)
+        else {
+            panic!("submit the requested form")
+        };
+        assert!(!services.accepts(&token, &services.account, &endpoint));
+        assert!(services.accepts(&next, &services.account, &endpoint));
+        assert_eq!(services.act(CommandAction::Complete), Outcome::Stay);
+        services.act(CommandAction::Cancel);
+        assert!(!services.accepts(&next, &services.account, &endpoint));
+        assert!(!services.loading && services.form.is_none());
     }
 
     #[test]

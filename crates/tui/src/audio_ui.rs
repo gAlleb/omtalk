@@ -1,6 +1,6 @@
 //! Audio controls and a recording draft bound to the chat where recording began.
 use crate::{
-    app::{Action, App, ChatKind},
+    app::{Action, App, ChatKind, MediaState},
     audio,
 };
 use crossterm::event::{KeyCode, KeyEvent};
@@ -10,6 +10,7 @@ use std::path::PathBuf;
 pub struct Recorder {
     pub account: BareJid,
     pub chat: BareJid,
+    opening: u64,
     pub path: PathBuf,
     pub seconds: f64,
     pub level: u8,
@@ -31,18 +32,17 @@ impl App {
                 .find(|(r, _)| r.y == a.1)
                 .map(|(_, line)| *line)
         });
-        let slot = under
-            .and_then(|i| chat.lines.get(i))
-            .and_then(|l| l.media.as_ref())
-            .or_else(|| {
-                chat.lines
-                    .iter()
-                    .rev()
-                    .filter_map(|l| l.media.as_ref())
-                    .find(|m| crate::audio::supported(std::path::Path::new(&m.name)))
-            });
+        let slot = if let Some(i) = under {
+            chat.lines.get(i).and_then(|l| l.media.as_ref())
+        } else {
+            chat.lines
+                .iter()
+                .rev()
+                .filter_map(|l| l.media.as_ref())
+                .find(|m| matches!(&m.state, MediaState::Ready(path) if audio::supported(path)))
+        };
         if let Some(slot) = slot
-            && let crate::app::MediaState::Ready(path) = &slot.state
+            && let MediaState::Ready(path) = &slot.state
             && audio::supported(path)
         {
             return vec![Action::Audio(match seconds {
@@ -56,10 +56,17 @@ impl App {
                 None => audio::Command::Toggle(path.clone()),
             })];
         }
-        self.status = tr!(
-            "no downloaded audio selected",
-            "нет загруженного аудио для проигрывания"
-        )
+        self.status = if slot.is_some_and(|s| audio::supported(std::path::Path::new(&s.name))) {
+            tr!(
+                "download the selected audio first",
+                "сначала скачайте выбранное аудио"
+            )
+        } else {
+            tr!(
+                "no downloaded audio selected",
+                "нет загруженного аудио для проигрывания"
+            )
+        }
         .into();
         Vec::new()
     }
@@ -79,6 +86,7 @@ impl App {
         self.recorder = Some(Recorder {
             account: chat.account.clone(),
             chat: chat.jid.clone(),
+            opening: chat.opening,
             path: path.clone(),
             seconds: 0.0,
             level: 0,
@@ -131,9 +139,23 @@ impl App {
         }
         if button == 1 && r.ready {
             let r = self.recorder.take().unwrap();
-            let index = self.chat(&r.account, &r.chat, ChatKind::Direct);
             let mut actions = vec![Action::Audio(audio::Command::Stop)];
-            actions.extend(self.upload(index, r.path));
+            if let Some(index) = self
+                .chats
+                .iter()
+                .position(|c| c.opening == r.opening && c.account == r.account && c.jid == r.chat)
+            {
+                actions.extend(self.upload(index, r.path));
+            } else {
+                // A room may disappear while its recording window is open.
+                // Never recreate it as a direct conversation to send the draft.
+                self.status = tr!(
+                    "the chat closed. Recording not sent. Save a local copy instead.",
+                    "чат закрылся, запись не отправлена. Можно сохранить её на диск"
+                )
+                .into();
+                actions.extend(self.save_file(r.path));
+            }
             return actions;
         }
         Vec::new()
@@ -143,6 +165,66 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn audio_commands_use_ready_files_unless_the_user_selected_a_specific_row() {
+        let me: BareJid = "me@example.org".parse().unwrap();
+        let mut app = App::new(vec![me.clone()], crate::config::Modifier::Ctrl, 26, 30);
+        let chat = app.chat(&me, &"you@example.org".parse().unwrap(), ChatKind::Direct);
+        app.select(chat);
+        for name in ["ready.ogg", "later.ogg"] {
+            let mut line = crate::app::Line::message_sharing(
+                100,
+                "bob".into(),
+                format!("https://example.org/{name}"),
+                false,
+                false,
+                true,
+            );
+            line.media.as_mut().unwrap().state = MediaState::Ready(name.into());
+            app.push(chat, line);
+        }
+        for state in [
+            MediaState::Offered,
+            MediaState::Downloading(50),
+            MediaState::Failed("offline".into()),
+        ] {
+            app.chats[chat].lines[1].media.as_mut().unwrap().state = state;
+            assert_eq!(
+                app.audio_command(None),
+                [Action::Audio(audio::Command::Toggle("ready.ogg".into()))]
+            );
+            assert_eq!(
+                app.audio_command(Some(1.0)),
+                [Action::Audio(audio::Command::Seek("ready.ogg".into(), 1.0))]
+            );
+        }
+        app.areas
+            .message_lines
+            .push((ratatui::layout::Rect::new(0, 3, 10, 1), 1));
+        app.selection = Some(((0, 3), (2, 3)));
+        assert!(app.audio_command(None).is_empty());
+        assert!(app.status.contains(tr!("download", "скачайте")));
+        assert!(app.audio_command(Some(1.0)).is_empty());
+    }
+    #[test]
+    fn a_closed_room_never_turns_a_pending_recording_into_a_private_message() {
+        let me: BareJid = "me@example.org".parse().unwrap();
+        let room: BareJid = "room@muc.example.org".parse().unwrap();
+        let mut app = App::new(vec![me.clone()], crate::config::Modifier::Ctrl, 26, 30);
+        let index = app.chat(&me, &room, ChatKind::Room { nick: "me".into() });
+        app.select(index);
+        app.record_voice();
+        let draft = app.recorder.as_mut().unwrap();
+        draft.recording = false;
+        draft.ready = true;
+        let path = draft.path.clone();
+        app.remove_chat(index);
+        app.chat(&me, &room, ChatKind::Direct);
+        assert_eq!(app.recorder_button(1), [Action::Audio(audio::Command::Stop)]);
+        assert_eq!(app.file_save.unwrap().source, path);
+        assert!(app.chats[0].lines.is_empty());
+    }
+
     #[test]
     fn recording_stays_bound_to_its_original_room_and_cancel_never_sends() {
         let me: BareJid = "me@example.org".parse().unwrap();

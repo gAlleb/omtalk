@@ -19,6 +19,8 @@ use crate::pep::{self, Access};
 use crate::{AccountConfig, AccountEvent, Error, Event, PepItem, Server, disco};
 use crate::{muc, roster};
 
+type JoinReply = oneshot::Sender<Result<muc::Joined, Error>>;
+
 enum Command {
     Send(Box<Stanza>, oneshot::Sender<Result<(), Error>>),
     Iq {
@@ -30,8 +32,7 @@ enum Command {
     Join {
         room: BareJid,
         presence: Box<xmpp_parsers::presence::Presence>,
-        /// The nick the room gave, which may not be the one asked for (status 210).
-        reply: oneshot::Sender<Result<String, Error>>,
+        reply: JoinReply,
     },
     /// A message archive query: its results arrive as messages before the answer.
     Archive {
@@ -65,6 +66,8 @@ pub struct Account {
     /// or a groupchat message that looks like a room's.
     /// With the nick each is entered under: a status changed goes to them too.
     rooms: std::sync::Arc<std::sync::Mutex<HashMap<BareJid, String>>>,
+    /// Serialize local read-modify-write operations on the account's bookmarks.
+    pub(crate) bookmark_updates: std::sync::Arc<tokio::sync::Mutex<()>>,
     /// One's own status, said on every login and on entering a room.
     status: std::sync::Arc<std::sync::Mutex<crate::presence::OwnStatus>>,
 }
@@ -85,6 +88,7 @@ impl Account {
             iq_timeout,
             task,
             rooms: Default::default(),
+            bookmark_updates: Default::default(),
             status,
         }
     }
@@ -154,6 +158,19 @@ impl Account {
         answer.await.map_err(|_| Error::Stopped)?
     }
 
+    /// Queue a receipt without waiting for a stream acknowledgement, even if the
+    /// account is reconnecting. The event pump serves all accounts.
+    pub fn queue_receipt(&self, receipt: Message) {
+        let (reply, _) = oneshot::channel();
+        let command = Command::Send(Box::new(receipt.into()), reply);
+        if let Err(mpsc::error::TrySendError::Full(command)) = self.commands.try_send(command) {
+            let commands = self.commands.clone();
+            tokio::spawn(async move {
+                let _ = commands.send(command).await;
+            });
+        }
+    }
+
     /// Sends an `<iq type="get">`; `to: None` addresses the own account.
     pub async fn get(&self, to: Option<Jid>, payload: impl Into<Element>) -> Result<Option<Element>, Error> {
         self.iq(to, IqRequest::Get(payload.into())).await
@@ -216,7 +233,7 @@ impl Account {
         &self,
         room: BareJid,
         presence: xmpp_parsers::presence::Presence,
-    ) -> Result<String, Error> {
+    ) -> Result<muc::Joined, Error> {
         let (reply, answer) = oneshot::channel();
         self.command(Command::Join {
             room,
@@ -395,7 +412,7 @@ async fn run(
     check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut queries: HashMap<String, Collecting> = HashMap::new();
     // Rooms being entered, until the room confirms or refuses.
-    let mut joins: HashMap<BareJid, oneshot::Sender<Result<String, Error>>> = HashMap::new();
+    let mut joins: HashMap<BareJid, JoinReply> = HashMap::new();
     let (finished_tx, mut finished) = mpsc::unbounded_channel::<(String, Result<Option<Element>, Error>)>();
     loop {
         // Biased: a query's results come before its answer on the stream, but tokio-xmpp
@@ -554,7 +571,7 @@ async fn execute(client: &mut Client, command: Command) -> Option<Option<oneshot
                 Err(_) => drop(reply.send(Err(Error::Queued))),
                 Ok(Err(e)) => drop(reply.send(Err(Error::Send(e.to_string())))),
                 // Without stream management, out on the stream is all there is to know.
-                Ok(Ok(_)) if !managed => drop(reply.send(Ok(()))),
+                Ok(Ok(_)) if !managed || reply.is_closed() => drop(reply.send(Ok(()))),
                 // With it, sent is not yet received: the server acknowledges (XEP-0198),
                 // or, a resumption refused, the stanza is dropped and said lost.
                 Ok(Ok(mut token)) => drop(tokio::spawn(async move {
@@ -661,8 +678,68 @@ fn message_event(message: Message) -> Event {
 }
 
 #[cfg(test)]
-mod shutdown_tests {
+mod tests {
     use super::*;
+
+    fn test_account() -> (Account, mpsc::Receiver<Command>) {
+        let (commands, queue) = mpsc::channel(1);
+        let account = Account {
+            jid: "me@example.org".parse().unwrap(),
+            commands,
+            iq_timeout: Duration::from_secs(1),
+            task: tokio::spawn(std::future::pending::<()>()).abort_handle(),
+            rooms: Default::default(),
+            bookmark_updates: Default::default(),
+            status: Default::default(),
+        };
+        (account, queue)
+    }
+
+    #[tokio::test]
+    async fn a_failed_bookmark_read_must_not_publish_defaults() {
+        use crate::bookmarks::Change;
+        let (account, mut queue) = test_account();
+        let room: BareJid = "room@muc.example".parse().unwrap();
+        for change in [Change::Nick("Different"), Change::DisableAutojoin] {
+            let client = account.clone();
+            let room = room.clone();
+            let update = tokio::spawn(async move { client.update_bookmark(&room, change).await });
+            let Some(Command::Iq {
+                request: IqRequest::Get(_),
+                reply,
+                ..
+            }) = queue.recv().await
+            else {
+                panic!("read before updating a bookmark")
+            };
+            reply.send(Err(Error::Timeout)).unwrap();
+            assert!(matches!(update.await.unwrap(), Err(Error::Timeout)));
+            assert!(queue.try_recv().is_err(), "must not publish after a read failure");
+        }
+        account.task.abort();
+    }
+
+    #[tokio::test]
+    async fn receipts_never_wait_for_ack_or_a_full_queue() {
+        let (account, mut queue) = test_account();
+        // A second receipt must not stall processing while the first one is queued.
+        for id in ["one", "two"] {
+            account.queue_receipt(crate::receipts::receipt("you@example.org".parse().unwrap(), id));
+        }
+        for _ in 0..2 {
+            let command = tokio::time::timeout(Duration::from_secs(1), queue.recv())
+                .await
+                .unwrap();
+            let Some(Command::Send(_, reply)) = command else {
+                panic!("receipt must be queued")
+            };
+            assert!(
+                reply.is_closed(),
+                "no task should wait for this receipt's acknowledgement"
+            );
+        }
+        account.task.abort();
+    }
 
     #[tokio::test]
     async fn stop_cancels_an_account_with_a_full_queue_or_an_unanswered_stop() {
@@ -685,6 +762,7 @@ mod shutdown_tests {
                 iq_timeout: Duration::from_secs(1),
                 task: task.abort_handle(),
                 rooms: Default::default(),
+                bookmark_updates: Default::default(),
                 status: Default::default(),
             };
             tokio::time::timeout(STOP_WAIT + Duration::from_secs(1), account.stop())

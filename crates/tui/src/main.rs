@@ -94,6 +94,8 @@ fn main() {
             EnableFocusChange
         )
     }) {
+        // The raw mode and some of the escape sequences may already be active.
+        restore_terminal();
         eprintln!("cannot take over the terminal: {e}");
         std::process::exit(1);
     }

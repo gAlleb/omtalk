@@ -88,6 +88,17 @@ fn password() -> String {
 #[tokio::main(flavor = "multi_thread")]
 async fn main() {
     let options = options();
+    let _account_lock = omtalk_store::lock_account(&options.db, &options.jid).unwrap_or_else(|e| {
+        if e.kind() == std::io::ErrorKind::WouldBlock {
+            eprintln!(
+                "{} is already open in omtalk. Use a separate --db for another device.",
+                options.jid
+            );
+        } else {
+            eprintln!("cannot lock {} for {}: {e}", options.db.display(), options.jid);
+        }
+        std::process::exit(1)
+    });
     let store = Store::open(&options.db).unwrap_or_else(|e| {
         eprintln!("cannot open {}: {e}", options.db.display());
         std::process::exit(1)
@@ -121,6 +132,12 @@ async fn main() {
     let driver = omemo.clone();
     tokio::spawn(async move {
         while let Some(event) = events.recv().await {
+            // Reset the previous session's state before catching up this session.
+            match driver.handle(&event.event).await {
+                Ok(Some(incoming)) => show::incoming(&incoming),
+                Ok(None) => {}
+                Err(e) => show::error(&format!("{e}")),
+            }
             match &event.event {
                 Event::Online { jid, resumed } => {
                     show::info(&format!(
@@ -150,11 +167,6 @@ async fn main() {
                     std::process::exit(1);
                 }
                 _ => {}
-            }
-            match driver.handle(&event.event).await {
-                Ok(Some(incoming)) => show::incoming(&incoming),
-                Ok(None) => {}
-                Err(e) => show::error(&format!("{e}")),
             }
         }
     });

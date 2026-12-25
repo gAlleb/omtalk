@@ -20,19 +20,23 @@ pub struct KeyRow {
 
 /// What the window asks the runtime to do.
 #[derive(Debug, Clone, PartialEq)]
-pub enum Request {
-    Load {
-        account: BareJid,
-        peer: Option<BareJid>,
-    },
+pub struct Request {
+    pub token: String,
+    pub account: BareJid,
+    /// Keep the original window's peer even when editing one of our own devices.
+    pub peer: Option<BareJid>,
+    pub operation: Operation,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Operation {
+    Load,
     Trust {
-        account: BareJid,
         owner: BareJid,
         device: u32,
         trust: Trust,
     },
     Remove {
-        account: BareJid,
         device: u32,
     },
 }
@@ -48,6 +52,7 @@ pub enum KeyButton {
 }
 
 pub struct Keys {
+    pub token: String,
     pub account: BareJid,
     /// Whose devices besides one's own; `None` for one's own only.
     pub peer: Option<BareJid>,
@@ -70,11 +75,8 @@ pub enum Outcome {
 
 impl Keys {
     pub fn open(account: BareJid, peer: Option<BareJid>) -> (Self, Request) {
-        let request = Request::Load {
-            account: account.clone(),
-            peer: peer.clone(),
-        };
-        let keys = Self {
+        let mut keys = Self {
+            token: String::new(),
             account,
             peer,
             rows: Vec::new(),
@@ -83,7 +85,20 @@ impl Keys {
             problem: None,
             confirm_remove: None,
         };
+        let request = keys.request(Operation::Load);
         (keys, request)
+    }
+
+    fn request(&mut self, operation: Operation) -> Request {
+        self.loading = true;
+        self.confirm_remove = None;
+        self.token = omtalk_xmpp::receipts::new_id();
+        Request {
+            token: self.token.clone(),
+            account: self.account.clone(),
+            peer: self.peer.clone(),
+            operation,
+        }
     }
 
     pub fn loaded(&mut self, rows: Result<Vec<KeyRow>, String>) {
@@ -93,7 +108,10 @@ impl Keys {
                 self.rows = rows;
                 self.problem = None;
             }
-            Err(problem) => self.problem = Some(problem),
+            Err(problem) => {
+                self.rows.clear();
+                self.problem = Some(problem);
+            }
         }
         self.cursor = self.cursor.min(self.rows.len().saturating_sub(1));
     }
@@ -133,6 +151,9 @@ impl Keys {
 
     /// Which buttons make sense for the selected device.
     pub fn buttons(&self) -> Vec<KeyButton> {
+        if self.loading {
+            return vec![KeyButton::Close];
+        }
         let mut buttons = Vec::new();
         if let Some(row) = self.selected().filter(|r| !r.this_device) {
             if row.trust != Trust::Verified {
@@ -172,22 +193,15 @@ impl Keys {
                     self.confirm_remove = Some(row.device);
                     return Outcome::Stay;
                 }
-                self.confirm_remove = None;
-                self.loading = true;
-                return Outcome::Ask(Request::Remove {
-                    account: self.account.clone(),
-                    device: row.device,
-                });
+                return Outcome::Ask(self.request(Operation::Remove { device: row.device }));
             }
             KeyButton::Close => unreachable!(),
         };
-        self.loading = true;
-        Outcome::Ask(Request::Trust {
-            account: self.account.clone(),
+        Outcome::Ask(self.request(Operation::Trust {
             owner: row.owner,
             device: row.device,
             trust,
-        })
+        }))
     }
 }
 
@@ -272,17 +286,34 @@ mod tests {
     }
 
     #[test]
+    fn failed_refresh_cannot_act_on_stale_devices() {
+        let mut keys = keys();
+        assert!(matches!(keys.press(KeyButton::Verify), Outcome::Ask(_)));
+        keys.loaded(Err("offline".into()));
+        assert!(keys.rows.is_empty());
+        assert_eq!(keys.buttons(), [KeyButton::Close]);
+        assert_eq!(keys.on_key(key('d')), Outcome::Stay);
+    }
+
+    #[test]
     fn decisions_go_to_the_selected_device_and_removal_is_asked_twice() {
         let mut keys = keys();
         assert_eq!(
             keys.on_key(key('v')),
-            Outcome::Ask(Request::Trust {
+            Outcome::Ask(Request {
+                token: keys.token.clone(),
                 account: jid("me@home.org"),
-                owner: jid("bob@home.org"),
-                device: 1,
-                trust: Trust::Verified
+                peer: Some(jid("bob@home.org")),
+                operation: Operation::Trust {
+                    owner: jid("bob@home.org"),
+                    device: 1,
+                    trust: Trust::Verified
+                }
             })
         );
+        assert_eq!(keys.on_key(key('d')), Outcome::Stay);
+        assert_eq!(keys.buttons(), [KeyButton::Close]);
+        keys.loaded(Ok(keys.rows.clone()));
         assert!(
             !keys.buttons().contains(&KeyButton::Remove),
             "a peer's device is not ours to remove"
@@ -299,9 +330,11 @@ mod tests {
         assert_eq!(keys.confirm_remove, Some(3));
         assert_eq!(
             keys.on_key(key('x')),
-            Outcome::Ask(Request::Remove {
+            Outcome::Ask(Request {
+                token: keys.token.clone(),
                 account: jid("me@home.org"),
-                device: 3
+                peer: Some(jid("bob@home.org")),
+                operation: Operation::Remove { device: 3 }
             })
         );
         assert_eq!(

@@ -153,7 +153,7 @@ is sent if no player is playing or its title is unavailable.
 
 
 The smile button beside the attachment and notification controls (or `/emoji`)
-opens an offline picker with 375 common Unicode emoji. Skin-tone and gender
+opens an offline picker with 948 Unicode emoji. Skin-tone and gender
 duplicates are left out. Arrows select;
 Enter or a click inserts the whole emoji at the input cursor without sending.
 The picker stays open for selecting several emoji in a row.
@@ -201,7 +201,9 @@ with the author's nick, so other clients can show the context too.
 
 `/edit` puts your last message in the chat into the input line. `Enter` sends the
 correction, `Esc` cancels. Corrected messages change in place and are marked “edited”
-(XEP-0308).
+(XEP-0308). While editing, even a leading `/` is literal text. Drafts, replies and
+edits stay with their chat and account until you quit. If sending an edit fails,
+the original text returns and the edit is restored in the input if it is still empty.
 
 Message styling (XEP-0393) supports `*strong*`, `_emphasis_`, `~strike~`, inline
 `` `code` ``, fenced code blocks, and `>` quotes. Markup remains visible but dimmed;
@@ -210,7 +212,8 @@ copying preserves the original text. Code is not styled internally.
 
 ### Reactions
 
-Right-click a message to choose 👍 💖 😂 😮 😢 🙏; select the emoji again to remove it.
+Right-click a message to choose 👍 👎 💖 😂 😮 😢 🙏 🔥 🎉 🤔 😡 💯.
+Select the emoji again to remove it.
 `/react 👍` targets the selected message, or the latest incoming one. Names such as
 `:+1:`, `heart`, `joy`, and `fire` also work. Reactions (XEP-0444) appear below messages,
 including attachments, with a count for each emoji. **Reactions are sent unencrypted,
@@ -251,10 +254,12 @@ continue to work.
 
 Send a file with `/upload path` (with path completion), the paperclip, or by dropping a
 file onto the terminal and confirming the prepared command with `Enter`. Clipboard
-pictures can be sent with Ctrl+V. Uploads use the server's HTTP upload service
+pictures can be sent with Ctrl+V when the input is empty. Uploads use the server's HTTP upload service
 (XEP-0363); in encrypted chats the file is encrypted first and sent as an `aesgcm://`
 link (XEP-0454). Progress appears during upload, followed by delivery ticks. Your own
 picture appears immediately without downloading it again.
+Transfers are limited to 50 MiB or the server's lower limit. Encrypted uploads
+include 16 extra bytes in this limit.
 
 Shared audio files have an inline player: play/pause, stop, elapsed/total time,
 and a waveform calculated from the audio. Click the waveform to seek. Nerd Font
@@ -271,7 +276,8 @@ The microphone button, or `/record`, starts a voice-message draft for the curren
 chat. Stop the recording, listen, then send or discard it; Esc discards it.
 Tab/arrow keys select buttons and Enter activates them. Recordings are mono Ogg
 Opus at 32 kbit/s, limited to ten minutes, and use the normal file-upload/OMEMO
-path. Changing chats does not change the recording's recipient.
+path. Changing chats does not change the recording's recipient. At ten minutes,
+recording stops automatically and the draft is ready to preview.
 
 Audio connects directly to the local PulseAudio server or PipeWire's PulseAudio
 compatibility socket. No external player, recorder, `libpulse` or `libasound` is
@@ -386,7 +392,9 @@ fade from the bottom line after ten seconds but remain in this channel.
 bookmark (XEP-0402), so clients can share the same nick. New rooms are bookmarked
 automatically. `/create name [Title]` creates and joins a persistent, members-only room
 with visible member addresses, suitable for OMEMO. An explicit `name@service` also works.
-`/invite address` adds a member and sends a direct invitation (XEP-0249). Incoming
+Repeating `/create` preserves an existing room's configuration. `/invite address`
+sends a direct invitation (XEP-0249), granting membership only when needed to
+enter a restricted room. Existing permissions and bans are preserved. Incoming
 invitations appear in the server channel with a ready `/join` command.
 
 `/topic text` changes the topic; `/name Title` changes the room title (owner only).
@@ -401,7 +409,7 @@ Roles use IRC-style marks (`~`, `@`, `%`, `+`) and are listed first.
 `/close`, prefix+`w`, or middle-click closes a chat locally but keeps its history;
 a direct chat reappears when a new message arrives. For a room, `/close` leaves it
 and prevents automatic entry here, without changing other clients. `/leave` also turns
-off autojoin in its shared bookmark. `/join` opens the room again.
+off autojoin in its shared bookmark. Both nick and autojoin changes preserve other bookmark fields. `/join` opens the room again.
 
 ### Services and IRC bridges
 
@@ -539,8 +547,10 @@ sounds, set only “Desktop notifications” to “all messages”. Sound uses t
 sound command. Mute silences all three signals and preserves your choices.
 Settings are saved separately for each account and chat, including biboumi channels.
 
-An unfocused window does not mark messages read, even in the open chat. When focused,
-omtalk sends requested read markers to the contact or room (unless `read_markers = false`).
+An unfocused window does not mark messages read, even in the open chat. While you
+scroll back through history, new messages stay unread until you return to the end or
+explicitly mark the chat read. In the focused window omtalk sends requested read
+markers to the contact or room (unless `read_markers = false`).
 Room markers use the room's own message ID and require its support for stable IDs
 (XEP-0359), as used by Conversations. Read positions are also synchronized with your
 other clients (XEP-0490). Local read positions are kept
@@ -586,7 +596,7 @@ address is given or the description says otherwise.
 | Rooms | `/room` | Manage room configuration, affiliations, roles, topic and avatar |
 | Rooms | `/join ADDRESS [NICK]` | Join a room |
 | Rooms | `/create NAME [TITLE]` | Create a room; NAME may be an address |
-| Rooms | `/invite ADDRESS` | Add and invite a member to the current room |
+| Rooms | `/invite ADDRESS` | Invite someone to the room, granting membership if needed |
 | Rooms | `/topic [TEXT]` | Show/change the room topic |
 | Rooms | `/nick [NICK]` | Change/reset your room nick |
 | Rooms | `/leave` | Leave and disable autojoin in the shared bookmark |
@@ -599,6 +609,9 @@ address is given or the description says otherwise.
 | Messages | `/react EMOJI`, `/reactions` | Toggle a reaction / see who reacted |
 | Messages | `/me TEXT` | Send an action |
 | Messages | `/upload PATH` | Upload a file |
+| Audio | `/play`, `/stop` | Toggle playback or stop the player |
+| Audio | `/seek SECONDS` | Seek to a position |
+| Audio | `/record` | Record a voice message |
 | History | `/search WORDS` | Search the current chat's local history |
 | Presence | `/away [TEXT]`, `/dnd [TEXT]`, `/online [TEXT]` | Set status for all accounts |
 | Devices | `/devices` | Refresh the current direct chat's device list |
@@ -619,10 +632,15 @@ mise run test
 ```
 
 This prepares the python-omemo oracle from `tests/oracle/uv.lock`, starts a disposable
-Prosody in Docker, and runs `cargo test --workspace`. The test server listens only on
+Prosody in Docker, and runs `cargo test --workspace --locked --all-features --no-fail-fast`.
+It then checks terminal recovery on startup failure. The test server listens only on
 `127.0.0.1:15222` and starts with empty data each time. Accounts `alice`…`frank` and
-`u01`…`u80` at `localhost` use password `test`. `admin@localhost` is an administrator
+`u01`…`u88` at `localhost` use password `test`. `admin@localhost` is an administrator
 for ad-hoc command tests. Upload service: `upload.localhost`, HTTP at `127.0.0.1:15280`.
+
+Run `mise run test-audio` to test playback and recording with PipeWire, pipewire-pulse,
+WirePlumber's `policy` profile, pactl, dbus-run-session and Python 3. The test starts
+a private virtual sound device and records from its monitor.
 
 ### Testing against other clients
 

@@ -12,6 +12,8 @@ use sha2::{Digest, Sha256};
 /// Files larger than this are not fetched: a chat is no place for them, and a link from a
 /// stranger should not fill the disk.
 pub const MAX_SIZE: u64 = 50 * 1024 * 1024;
+/// XEP-0454 appends a 128-bit authentication tag to the HTTP body.
+pub const TAG_SIZE: u64 = 16;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -245,21 +247,24 @@ impl Media {
         if let Some(path) = self.cached(cache_dir) {
             return Ok(path);
         }
-        let path = self.cache_path(cache_dir);
         let mut data = download(self.url(), progress).await?;
         if let Media::Encrypted { iv, key, .. } = self {
             data = decrypt(&data, iv, key)?;
         }
+        self.cache_bytes(cache_dir, &data).await
+    }
+
+    /// Publish only a complete snapshot. The sender and the receiver use the
+    /// same path and may finish concurrently when another resource echoes it.
+    pub async fn cache_bytes(&self, cache_dir: &Path, data: &[u8]) -> Result<PathBuf, Error> {
+        let path = self.cache_path(cache_dir);
         if let Some(dir) = path.parent() {
             tokio::fs::create_dir_all(dir).await?;
         }
-        // Written aside and renamed, so a half-written file is never taken for a whole one.
-        let partial = path.with_file_name(format!(
-            ".{}.part",
-            path.file_name().unwrap_or_default().to_string_lossy()
-        ));
+        let id = getrandom::u64().map_err(|e| std::io::Error::other(e.to_string()))?;
+        let partial = path.with_file_name(format!(".omtalk-{id:016x}.part"));
         if let Err(error) = async {
-            tokio::fs::write(&partial, &data).await?;
+            tokio::fs::write(&partial, data).await?;
             tokio::fs::rename(&partial, &path).await
         }
         .await
@@ -363,7 +368,7 @@ pub fn aesgcm_link(url: &str, iv: &[u8; 12], key: &[u8; 32]) -> String {
 pub async fn upload(
     url: &str,
     headers: &[(String, String)],
-    data: Vec<u8>,
+    data: impl AsRef<[u8]> + Send + 'static,
     content_type: Option<&str>,
     progress: impl Fn(u64, u64) + Send + Sync + 'static,
 ) -> Result<(), Error> {
@@ -374,8 +379,8 @@ pub async fn upload(
         .read_timeout(std::time::Duration::from_secs(60))
         .build()
         .map_err(|e| Error::Upload(e.to_string()))?;
+    let data = bytes::Bytes::from_owner(data);
     let total = data.len() as u64;
-    let data = bytes::Bytes::from(data);
     // In pieces, so that the progress moves as they go out.
     let pieces: Vec<bytes::Bytes> = (0..data.len())
         .step_by(UPLOAD_PIECE)

@@ -78,6 +78,7 @@ impl Device {
             while let Some(event) = events.recv().await {
                 match &event.event {
                     Event::Online { resumed, .. } => {
+                        driver.handle(&event.event).await.unwrap();
                         if !resumed {
                             driver.announce().await.unwrap();
                             deliver(&tx, driver.catch_up().await);

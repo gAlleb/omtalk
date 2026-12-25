@@ -265,6 +265,8 @@ mod tests {
             .save_message(
                 &chat.account,
                 &StoredMessage {
+                    rowid: None,
+                    correction_id: None,
                     chat: chat.jid.clone(),
                     sender: jid("writer@example.org"),
                     nick: Some("writer".into()),

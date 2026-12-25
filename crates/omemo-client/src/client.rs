@@ -28,6 +28,12 @@ const FIRST_HISTORY: usize = 100;
 /// The body other clients show when they cannot decrypt.
 const FALLBACK_BODY: &str = "This message is OMEMO encrypted, and your client cannot decrypt it.";
 
+#[derive(Default)]
+struct ArchiveSession {
+    epoch: u64,
+    ready: HashSet<BareJid>,
+}
+
 pub struct Omemo {
     account: Account,
     device_id: DeviceId,
@@ -36,7 +42,7 @@ pub struct Omemo {
     /// Whether this session has read the archive yet. Until it has, live messages must
     /// not move the archive position: they arrive first after a reconnect, and moving
     /// past them would skip what was missed before.
-    caught_up: Mutex<HashSet<BareJid>>,
+    caught_up: Mutex<ArchiveSession>,
     /// Room occupants by nick, with their real JIDs: a group message names only the
     /// nick, but its keys belong to the real account.
     occupants: Mutex<HashMap<BareJid, HashMap<String, BareJid>>>,
@@ -155,6 +161,21 @@ pub struct SendReport {
     pub untrusted: Vec<(BareJid, DeviceId)>,
 }
 
+impl SendReport {
+    /// Once the account has accepted a stanza, its set of target devices is
+    /// final, even if acknowledgement must wait for reconnection.
+    fn submitted(
+        self,
+        result: Result<(), omtalk_xmpp::Error>,
+        report: impl FnOnce(Self),
+    ) -> Result<(), Error> {
+        if matches!(result, Ok(()) | Err(omtalk_xmpp::Error::Queued)) {
+            report(self);
+        }
+        result.map_err(Error::from)
+    }
+}
+
 impl Omemo {
     /// OMEMO for `account`; nothing is saved. See [`Omemo::persisting`].
     pub fn new(account: Account, state: State) -> Self {
@@ -168,7 +189,7 @@ impl Omemo {
             device_id: state.keys.device_id,
             state: Mutex::new(state),
             persist,
-            caught_up: Mutex::new(HashSet::new()),
+            caught_up: Mutex::default(),
             healed: Mutex::new(HashMap::new()),
             occupants: Mutex::new(HashMap::new()),
         }
@@ -196,8 +217,6 @@ impl Omemo {
     /// own other devices reach this one, puts this device into the own device list and
     /// publishes its bundle.
     pub async fn announce(&self) -> Result<(), Error> {
-        // A new session: rooms have to be joined and every archive read again.
-        self.caught_up.lock().await.clear();
         self.account.set(None, carbons::Enable).await?;
         let own = self.account.jid().clone();
         // Only a node that is not there (a fresh account) is an empty list. Any other
@@ -221,10 +240,25 @@ impl Omemo {
 
     /// Handles an event of this account. Returns the decrypted message, if the event was one.
     pub async fn handle(&self, event: &Event) -> Result<Option<Incoming>, Error> {
+        self.handle_with(event, |_| Ok(())).await
+    }
+
+    /// Save a live message before advancing its archive position. A failed
+    /// write suspends cursor updates until the next successful catch-up.
+    pub async fn handle_with(
+        &self,
+        event: &Event,
+        save: impl FnOnce(&Incoming) -> Result<(), crate::PersistError> + Send,
+    ) -> Result<Option<Incoming>, Error> {
         match event {
             Event::Online { resumed: false, .. } => {
                 // Presence from a new session rebuilds the room rosters. Old nick
                 // mappings must not survive a departure missed while disconnected.
+                {
+                    let mut session = self.caught_up.lock().await;
+                    session.epoch = session.epoch.wrapping_add(1);
+                    session.ready.clear();
+                }
                 self.occupants.lock().await.clear();
                 Ok(None)
             }
@@ -288,40 +322,67 @@ impl Omemo {
                     let id = envelope::archive_id(&room, message)?;
                     Some((room, id))
                 });
+                let incoming = match envelope::open_group(self.account.jid(), (**message).clone(), resolve)? {
+                    Some(envelope) => {
+                        let room = envelope.peer.clone();
+                        let archive_id = archived.as_ref().map(|(_, id)| id.clone());
+                        self.open_live(&room, envelope, archive_id, save).await?
+                    }
+                    None => None,
+                };
                 if let Some((room, id)) = &archived {
                     self.live_archive_position(room, id).await?;
                 }
-                let incoming = match envelope::open_group(self.account.jid(), (**message).clone(), resolve)? {
-                    Some(envelope) => self.open_envelope(envelope).await?,
-                    None => None,
-                };
-                Ok(incoming.map(|i| Incoming {
-                    archive_id: archived.map(|(_, id)| id),
-                    ..i
-                }))
+                Ok(incoming)
             }
             Event::Message(message) => {
-                let incoming = match envelope::open(self.account.jid(), (**message).clone()) {
-                    Some(envelope) => self.open_envelope(envelope).await?,
-                    None => None,
-                };
                 let own = self.account.jid().clone();
                 let archive_id = envelope::archive_id(&own, message);
+                let incoming = match envelope::open(&own, (**message).clone()) {
+                    Some(envelope) => self.open_live(&own, envelope, archive_id.clone(), save).await?,
+                    None => None,
+                };
                 if let Some(id) = &archive_id {
                     self.live_archive_position(&own, id).await?;
                 }
-                Ok(incoming.map(|i| Incoming { archive_id, ..i }))
+                Ok(incoming)
             }
             _ => Ok(None),
         }
     }
 
+    async fn open_live(
+        &self,
+        archive: &BareJid,
+        envelope: envelope::Envelope,
+        id: Option<String>,
+        save: impl FnOnce(&Incoming) -> Result<(), crate::PersistError> + Send,
+    ) -> Result<Option<Incoming>, Error> {
+        let result = self.open_envelope(envelope, None, id, save).await;
+        if matches!(result, Err(Error::Persist(_))) {
+            self.caught_up.lock().await.ready.remove(archive);
+        }
+        result
+    }
+
     /// What to show for a message: plain text as it is, OMEMO decrypted. `None` for
     /// what is not meant to be shown here (see [`ignorable`]).
-    async fn open_envelope(&self, envelope: envelope::Envelope) -> Result<Option<Incoming>, Error> {
+    async fn open_envelope(
+        &self,
+        envelope: envelope::Envelope,
+        at: Option<i64>,
+        archive_id: Option<String>,
+        save: impl FnOnce(&Incoming) -> Result<(), crate::PersistError> + Send,
+    ) -> Result<Option<Incoming>, Error> {
+        let stage = |mut incoming: Incoming| -> Result<Incoming, Error> {
+            incoming.at = at;
+            incoming.archive_id = archive_id;
+            save(&incoming)?;
+            Ok(incoming)
+        };
         let encrypted = match envelope.content {
             Content::Plain(text) => {
-                return Ok(Some(Incoming {
+                return Ok(Some(stage(Incoming {
                     peer: envelope.peer,
                     sender: envelope.sender,
                     nick: envelope.nick,
@@ -339,10 +400,10 @@ impl Omemo {
                     reply_to: envelope.meta.reply_to,
                     replaces: envelope.meta.replaces,
                     shared_file: envelope.meta.shared_file,
-                }));
+                })?));
             }
             Content::Omemo(_) if self.has_no_key(&envelope) => {
-                return Ok(Some(Incoming {
+                return Ok(Some(stage(Incoming {
                     peer: envelope.peer,
                     sender: envelope.sender,
                     nick: envelope.nick,
@@ -360,7 +421,7 @@ impl Omemo {
                     reply_to: envelope.meta.reply_to,
                     replaces: envelope.meta.replaces,
                     shared_file: false,
-                }));
+                })?));
             }
             Content::Omemo(encrypted) => encrypted,
         };
@@ -369,7 +430,7 @@ impl Omemo {
         if envelope.sender == *self.account.jid() && encrypted.header.sid == self.device_id {
             // Its plaintext is already local, but the room's echo still acknowledges
             // the message and supplies the id used for reactions and read markers.
-            return Ok(Some(Incoming {
+            return Ok(Some(stage(Incoming {
                 peer: envelope.peer,
                 sender: envelope.sender,
                 nick: envelope.nick,
@@ -387,7 +448,7 @@ impl Omemo {
                 reply_to: envelope.meta.reply_to,
                 replaces: envelope.meta.replaces,
                 shared_file: envelope.meta.shared_file,
-            }));
+            })?));
         }
         let (sender, device) = (envelope.sender.clone(), encrypted.header.sid);
         let parts = Received {
@@ -397,7 +458,7 @@ impl Omemo {
             direction: envelope.direction,
             meta: envelope.meta,
         };
-        let result = self.receive(parts, encrypted).await;
+        let result = self.receive(parts, encrypted, stage).await;
         if let Err(Error::Omemo(omemo_xml::Error::Omemo(
             omemo::Error::Mac
             | omemo::Error::NoSession
@@ -447,7 +508,12 @@ impl Omemo {
         Ok(())
     }
 
-    async fn receive(&self, envelope: Received, encrypted: xml::Encrypted) -> Result<Incoming, Error> {
+    async fn receive(
+        &self,
+        envelope: Received,
+        encrypted: xml::Encrypted,
+        stage: impl FnOnce(Incoming) -> Result<Incoming, Error> + Send,
+    ) -> Result<Incoming, Error> {
         let device = encrypted.header.sid;
         let key = (envelope.sender.clone(), device);
         let mut state = self.state.lock().await;
@@ -477,6 +543,30 @@ impl Omemo {
         } else {
             None
         };
+        // Keep the text before committing the new receive state. If the
+        // history write fails, an archive retry can still open this message.
+        let untrusted = !state.trust_of(&envelope.sender, device).receives();
+        let incoming = stage(Incoming {
+            peer: envelope.peer,
+            sender: envelope.sender.clone(),
+            nick: envelope.nick,
+            occupant_id: envelope.meta.occupant_id,
+            device: Some(device),
+            direction: envelope.direction,
+            encrypted: true,
+            text: decrypted
+                .plaintext
+                .map(|p| String::from_utf8_lossy(&p).into_owned()),
+            at: None,
+            not_for_this_device: false,
+            id: envelope.meta.id,
+            markable: envelope.meta.markable,
+            archive_id: None,
+            untrusted,
+            reply_to: envelope.meta.reply_to,
+            replaces: envelope.meta.replaces,
+            shared_file: false,
+        })?;
         // The session is kept before the pre key is spent and before anything goes over
         // the network: lost now, a repeat of the key exchange would find neither, and the
         // first message would be gone. A repeat decrypts in the session kept.
@@ -495,7 +585,6 @@ impl Omemo {
         if decrypted.received.used_pre_key.is_some() {
             let _ = self.publish_bundle(&state).await;
         }
-        let untrusted = !state.trust_of(&envelope.sender, device).receives();
         drop(state);
         if let Some(empty) = answer {
             // To the sender's account, also for group messages: it concerns one session.
@@ -505,41 +594,23 @@ impl Omemo {
                 .await;
         }
 
-        Ok(Incoming {
-            peer: envelope.peer,
-            sender: envelope.sender,
-            nick: envelope.nick,
-            occupant_id: envelope.meta.occupant_id,
-            device: Some(device),
-            direction: envelope.direction,
-            encrypted: true,
-            text: decrypted
-                .plaintext
-                .map(|p| String::from_utf8_lossy(&p).into_owned()),
-            at: None,
-            not_for_this_device: false,
-            id: envelope.meta.id,
-            markable: envelope.meta.markable,
-            archive_id: None,
-            untrusted,
-            reply_to: envelope.meta.reply_to,
-            replaces: envelope.meta.replaces,
-            shared_file: false,
-        })
+        Ok(incoming)
     }
 
     /// Reads what the account's archive holds since this device last looked: messages
     /// that reached the account while this client was closed went to the clients that
     /// were online, and only the archive still has them. Call it after
-    /// [`Omemo::announce`]. On the very first run there is no position yet: the archive
-    /// is not read, only marked, so an old history is not replayed.
+    /// [`Omemo::announce`]. A first run starts with a bounded recent page.
     pub async fn catch_up(&self) -> Result<CatchUp, Error> {
         let mut messages = Vec::new();
         let mut marks = Vec::new();
         let mut caught = self
             .catch_up_archive(
                 None,
-                |m| messages.push(m),
+                |m| {
+                    messages.push(m);
+                    Ok(())
+                },
                 |m, chat| marks.push((m, chat)),
                 |_| {},
             )
@@ -557,7 +628,17 @@ impl Omemo {
         each: impl FnMut(Incoming) + Send,
         marked: impl FnMut(Mark, BareJid) + Send,
     ) -> Result<CatchUp, Error> {
-        self.catch_up_archive(None, each, marked, |_| {}).await
+        let mut each = each;
+        self.catch_up_archive(
+            None,
+            |m| {
+                each(m);
+                Ok(())
+            },
+            marked,
+            |_| {},
+        )
+        .await
     }
 
     /// The same for a group chat's archive: what the room got while this device was not
@@ -568,7 +649,15 @@ impl Omemo {
         let mut messages = Vec::new();
         let mut readers = Vec::new();
         let mut caught = self
-            .catch_up_archive(Some(room), |m| messages.push(m), |_, _| {}, |m| readers.extend(m))
+            .catch_up_archive(
+                Some(room),
+                |m| {
+                    messages.push(m);
+                    Ok(())
+                },
+                |_, _| {},
+                |m| readers.extend(m),
+            )
             .await?;
         caught.messages = messages;
         caught.room_reads = readers;
@@ -581,7 +670,17 @@ impl Omemo {
         room: &BareJid,
         each: impl FnMut(Incoming) + Send,
     ) -> Result<CatchUp, Error> {
-        self.catch_up_archive(Some(room), each, |_, _| {}, |_| {}).await
+        let mut each = each;
+        self.catch_up_archive(
+            Some(room),
+            |m| {
+                each(m);
+                Ok(())
+            },
+            |_, _| {},
+            |_| {},
+        )
+        .await
     }
 
     /// Room read checkpoints are delivered as each page is read, so a later page
@@ -592,76 +691,66 @@ impl Omemo {
         each: impl FnMut(Incoming) + Send,
         readers: impl FnMut(Vec<omtalk_xmpp::room_reads::RoomRead>) + Send,
     ) -> Result<CatchUp, Error> {
-        self.catch_up_archive(Some(room), each, |_, _| {}, readers).await
+        let mut each = each;
+        self.catch_up_archive(
+            Some(room),
+            |m| {
+                each(m);
+                Ok(())
+            },
+            |_, _| {},
+            readers,
+        )
+        .await
     }
 
-    /// Reads an archive from where this device stopped. Each page's messages go to `each`
-    /// once it is read; the [`CatchUp`] returned counts, its `messages` are empty.
-    async fn catch_up_archive(
+    /// Deliver each result before committing its archive ID. The callback
+    /// must return an error if its durable save failed. A repeated ID after a
+    /// crash between these two operations is safe to replay.
+    pub async fn catch_up_archive(
         &self,
         room: Option<&BareJid>,
-        mut each: impl FnMut(Incoming) + Send,
+        mut each: impl FnMut(Incoming) -> Result<(), crate::PersistError> + Send,
         mut marked: impl FnMut(Mark, BareJid) + Send,
         mut room_marked: impl FnMut(Vec<omtalk_xmpp::room_reads::RoomRead>) + Send,
     ) -> Result<CatchUp, Error> {
-        let mut hand_out = |caught: &mut CatchUp| {
-            caught.messages.drain(..).for_each(&mut each);
-            caught.marks.drain(..).for_each(|(mark, chat)| marked(mark, chat));
-            if !caught.room_reads.is_empty() {
-                room_marked(std::mem::take(&mut caught.room_reads));
-            }
+        let archive = room.cloned().unwrap_or_else(|| self.account.jid().clone());
+        let epoch = {
+            let mut session = self.caught_up.lock().await;
+            session.ready.remove(&archive);
+            session.epoch
         };
-        let own = self.account.jid().clone();
-        let archive = room.cloned().unwrap_or_else(|| own.clone());
         let mut after = self.state.lock().await.archive_positions.get(&archive).cloned();
         let mut caught = CatchUp::default();
-        if after.is_none() {
-            match room {
-                Some(_) => {
-                    let page = self.account.archive_last(room, ROOM_HISTORY).await?;
-                    // Nothing there yet: read from its start next time (an empty position),
-                    // not its last few again, or what comes meanwhile is cut to them.
-                    if page.messages.is_empty() {
-                        self.set_archive_position(&archive, "").await?;
-                    }
-                    for archived in page.messages {
-                        self.take_archived(room, archived, &mut caught).await?;
-                    }
-                }
-                // A new device: the last messages, so that the chats there were show up
-                // (what was encrypted before it existed only counted), then on from the
-                // newest.
-                None => {
-                    let page = self.account.archive_last(None, FIRST_HISTORY).await?;
-                    for archived in page.messages {
-                        self.open_archived(None, archived, &mut caught).await;
-                    }
-                    hand_out(&mut caught);
-                    let newest = self.account.archive_newest(room).await?;
-                    self.set_archive_position(&archive, newest.as_deref().unwrap_or_default())
-                        .await?;
-                }
-            }
-            hand_out(&mut caught);
-            self.caught_up.lock().await.insert(archive);
-            return Ok(caught);
-        }
         loop {
-            let page = match self
-                .account
-                // An empty position: from the archive's start.
-                .archive_after(room, after.as_deref().filter(|a| !a.is_empty()), ARCHIVE_PAGE)
-                .await
-            {
+            let first = after.is_none();
+            let query = if first {
+                self.account
+                    .archive_last(
+                        room,
+                        if room.is_some() {
+                            ROOM_HISTORY
+                        } else {
+                            FIRST_HISTORY
+                        },
+                    )
+                    .await
+            } else {
+                self.account
+                    .archive_after(room, after.as_deref().filter(|a| !a.is_empty()), ARCHIVE_PAGE)
+                    .await
+            };
+            let page = match query {
                 Ok(page) => page,
-                // The position is gone from the archive: expired, or the server lost
-                // its data. Everything since cannot be found; go on from now, and say so.
                 Err(omtalk_xmpp::Error::Stanza(e))
-                    if e.defined_condition == omtalk_xmpp::stanza_error::DefinedCondition::ItemNotFound =>
+                    if !first
+                        && e.defined_condition
+                            == omtalk_xmpp::stanza_error::DefinedCondition::ItemNotFound =>
                 {
-                    match self.account.archive_newest(room).await? {
+                    let newest = self.account.archive_newest(room).await?;
+                    let _session = self.archive_session(epoch).await?;
+                    match newest {
                         Some(newest) => self.set_archive_position(&archive, &newest).await?,
-                        // An empty archive: nothing to miss; next time starts afresh.
                         None => {
                             self.persist.forget_archive_position(&archive)?;
                             self.state.lock().await.archive_positions.remove(&archive);
@@ -672,23 +761,48 @@ impl Omemo {
                 }
                 Err(e) => return Err(e.into()),
             };
-            for archived in page.messages {
-                after = Some(archived.id.clone());
-                // A message whose position was kept but which did not get out would be
-                // lost for good: what was read goes out before anything can fail.
-                if let Err(e) = self.take_archived(room, archived, &mut caught).await {
-                    hand_out(&mut caught);
-                    return Err(e);
-                }
+            if first && page.messages.is_empty() {
+                let _session = self.archive_session(epoch).await?;
+                self.set_archive_position(&archive, "").await?;
             }
-            hand_out(&mut caught);
-            if page.complete || page.last.is_none() {
+            for archived in page.messages {
+                drop(self.archive_session(epoch).await?);
+                let id = archived.id.clone();
+                self.open_archived_with(room, archived, &mut caught, |m| each(m.clone()))
+                    .await;
+                let _session = self.archive_session(epoch).await?;
+                if matches!(caught.failed.last(), Some((_, Error::Persist(_)))) {
+                    return Err(caught.failed.pop().unwrap().1);
+                }
+                caught.messages.clear();
+                for (mark, chat) in caught.marks.drain(..) {
+                    marked(mark, chat);
+                }
+                if !caught.room_reads.is_empty() {
+                    room_marked(std::mem::take(&mut caught.room_reads));
+                }
+                self.set_archive_position(&archive, &id).await?;
+            }
+            if first || page.complete || page.last.is_none() {
                 break;
             }
-            after = page.last.or(after);
+            after = page.last;
         }
-        self.caught_up.lock().await.insert(archive);
+        self.archive_session(epoch).await?.ready.insert(archive);
         Ok(caught)
+    }
+
+    /// An old task finishing after a fresh login cannot mark the new
+    /// connection ready or overwrite its position. Keep the guard until commit.
+    async fn archive_session(
+        &self,
+        epoch: u64,
+    ) -> Result<tokio::sync::MutexGuard<'_, ArchiveSession>, Error> {
+        let session = self.caught_up.lock().await;
+        if session.epoch != epoch {
+            return Err(omtalk_xmpp::Error::Send("archive session changed".into()).into());
+        }
+        Ok(session)
     }
 
     /// The newest `max` messages with `peer` from the account's archive, for a chat this
@@ -729,25 +843,22 @@ impl Omemo {
         Ok((caught, oldest, complete))
     }
 
-    /// One archived message: opened, counted, and the archive's position moved past it.
-    async fn take_archived(
-        &self,
-        room: Option<&BareJid>,
-        archived: omtalk_xmpp::mam::Archived,
-        caught: &mut CatchUp,
-    ) -> Result<(), Error> {
-        let archive = room.cloned().unwrap_or_else(|| self.account.jid().clone());
-        let id = archived.id.clone();
-        self.open_archived(room, archived, caught).await;
-        self.set_archive_position(&archive, &id).await
-    }
-
     /// One archived message, opened and counted into `caught`.
     async fn open_archived(
         &self,
         room: Option<&BareJid>,
         archived: omtalk_xmpp::mam::Archived,
         caught: &mut CatchUp,
+    ) {
+        self.open_archived_with(room, archived, caught, |_| Ok(())).await;
+    }
+
+    async fn open_archived_with(
+        &self,
+        room: Option<&BareJid>,
+        archived: omtalk_xmpp::mam::Archived,
+        caught: &mut CatchUp,
+        save: impl FnOnce(&Incoming) -> Result<(), crate::PersistError> + Send,
     ) {
         let own = self.account.jid().clone();
         let at = archived.stamp.as_ref().map(|s| s.0.timestamp());
@@ -783,16 +894,15 @@ impl Omemo {
                 caught.unreadable += 1;
                 Ok(None)
             }
-            Ok(Some(envelope)) => self.open_envelope(envelope).await,
+            Ok(Some(envelope)) => {
+                self.open_envelope(envelope, at, Some(archived.id.clone()), save)
+                    .await
+            }
             Ok(None) => Ok(None),
             Err(error) => Err(error),
         };
         match result {
-            Ok(Some(incoming)) => caught.messages.push(Incoming {
-                at,
-                archive_id: Some(archived.id.clone()),
-                ..incoming
-            }),
+            Ok(Some(incoming)) => caught.messages.push(incoming),
             Ok(None) => {}
             // One message that does not decrypt must not hold up the rest.
             Err(error) => caught.failed.push((archived.id.clone(), error)),
@@ -816,8 +926,12 @@ impl Omemo {
     /// read in this session: live messages come first after a reconnect, and moving past
     /// them would skip what was missed before.
     async fn live_archive_position(&self, archive: &BareJid, id: &str) -> Result<(), Error> {
-        if self.caught_up.lock().await.contains(archive) {
-            self.set_archive_position(archive, id).await?;
+        let mut session = self.caught_up.lock().await;
+        if session.ready.contains(archive)
+            && let Err(error) = self.set_archive_position(archive, id).await
+        {
+            session.ready.remove(archive);
+            return Err(error);
         }
         Ok(())
     }
@@ -854,28 +968,9 @@ impl Omemo {
         id: &str,
         extra: Vec<Element>,
     ) -> Result<SendReport, Error> {
-        let mut state = self.state.lock().await;
         let mut report = SendReport::default();
-        let targets = self
-            .targets(&mut state, std::slice::from_ref(to), &mut report)
+        self.send_reporting(to, false, text, id, extra, |r| report = r)
             .await?;
-        if !targets.iter().any(|(jid, _)| jid == to) {
-            if report.untrusted.iter().any(|(jid, _)| jid == to) {
-                return Err(Error::NoTrustedDevices(to.clone()));
-            }
-            return Err(Error::NoDevices(to.clone()));
-        }
-        let encrypted = self.encrypt_for(&mut state, &targets, text)?;
-        // Encrypted and kept: the state is free for incoming messages while this one
-        // waits for the server's word.
-        drop(state);
-        self.account
-            .send(with(
-                stanza(MessageType::Chat, to.clone(), encrypted, Some(id)),
-                extra,
-            ))
-            .await?;
-        report.devices = targets;
         Ok(report)
     }
 
@@ -905,34 +1000,57 @@ impl Omemo {
         id: &str,
         extra: Vec<Element>,
     ) -> Result<SendReport, Error> {
-        let mut members = BTreeSet::new();
-        for affiliation in [Affiliation::Owner, Affiliation::Admin, Affiliation::Member] {
-            members.extend(self.account.affiliated(room, affiliation).await?);
-        }
-        if let Some(present) = self.occupants.lock().await.get(room) {
-            members.extend(present.values().cloned());
-        }
-        members.remove(self.account.jid());
+        let mut report = SendReport::default();
+        self.send_reporting(room, true, text, id, extra, |r| report = r)
+            .await?;
+        Ok(report)
+    }
 
+    /// As [`Self::send_with`] or [`Self::send_group_with`], also reporting
+    /// devices omitted from a queued message. The return value still distinguishes
+    /// a confirmed send from `Error::Xmpp(omtalk_xmpp::Error::Queued)`.
+    pub async fn send_reporting(
+        &self,
+        to: &BareJid,
+        room: bool,
+        text: &str,
+        id: &str,
+        extra: Vec<Element>,
+        report_to: impl FnOnce(SendReport),
+    ) -> Result<(), Error> {
+        let (kind, members) = if room {
+            let mut members = BTreeSet::new();
+            for affiliation in [Affiliation::Owner, Affiliation::Admin, Affiliation::Member] {
+                members.extend(self.account.affiliated(to, affiliation).await?);
+            }
+            if let Some(present) = self.occupants.lock().await.get(to) {
+                members.extend(present.values().cloned());
+            }
+            members.remove(self.account.jid());
+            (MessageType::Groupchat, members.into_iter().collect())
+        } else {
+            (MessageType::Chat, vec![to.clone()])
+        };
         let mut state = self.state.lock().await;
         let mut report = SendReport::default();
-        let members: Vec<_> = members.into_iter().collect();
         let targets = self.targets(&mut state, &members, &mut report).await?;
-        if !targets.iter().any(|(jid, _)| jid != self.account.jid()) {
-            return Err(Error::NoDevices(room.clone()));
+        if room {
+            if !targets.iter().any(|(jid, _)| jid != self.account.jid()) {
+                return Err(Error::NoDevices(to.clone()));
+            }
+        } else if !targets.iter().any(|(jid, _)| jid == to) {
+            if report.untrusted.iter().any(|(jid, _)| jid == to) {
+                return Err(Error::NoTrustedDevices(to.clone()));
+            }
+            return Err(Error::NoDevices(to.clone()));
         }
         let encrypted = self.encrypt_for(&mut state, &targets, text)?;
         // Encrypted and kept: the state is free for incoming messages while this one
         // waits for the server's word.
         drop(state);
-        self.account
-            .send(with(
-                stanza(MessageType::Groupchat, room.clone(), encrypted, Some(id)),
-                extra,
-            ))
-            .await?;
+        let message = with(stanza(kind, to.clone(), encrypted, Some(id)), extra);
         report.devices = targets;
-        Ok(report)
+        report.submitted(self.account.send(message).await, report_to)
     }
 
     /// All devices of `peers` and the own other devices, with a session for each one
@@ -1240,6 +1358,37 @@ fn stanza(type_: MessageType, to: BareJid, encrypted: xml::Encrypted, content: O
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_queued_stanza_still_reports_omitted_devices_once() {
+        use omtalk_xmpp::Error as Xmpp;
+        let peer: BareJid = "peer@example.org".parse().unwrap();
+        for result in [Ok(()), Err(Xmpp::Queued), Err(Xmpp::Stopped)] {
+            let queued = matches!(result, Err(Xmpp::Queued));
+            let confirmed = result.is_ok();
+            let report = SendReport {
+                devices: vec![(peer.clone(), 1)],
+                failed: vec![(peer.clone(), 2, Xmpp::Timeout.into())],
+                untrusted: vec![(peer.clone(), 3)],
+                without_omemo: vec!["other@example.org".parse().unwrap()],
+            };
+            let mut observed = None;
+            let status = report.submitted(result, |r| observed = Some(r));
+            assert_eq!(matches!(status, Err(Error::Xmpp(Xmpp::Queued))), queued);
+            assert_eq!(status.is_ok(), confirmed);
+            match status {
+                Ok(()) | Err(Error::Xmpp(Xmpp::Queued)) => {
+                    let r = observed.unwrap();
+                    assert_eq!(r.devices[0].1, 1);
+                    assert_eq!(r.failed[0].1, 2);
+                    assert_eq!(r.untrusted[0].1, 3);
+                    assert_eq!(r.without_omemo.len(), 1);
+                }
+                Err(Error::Xmpp(Xmpp::Stopped)) => assert!(observed.is_none()),
+                Err(other) => panic!("unexpected send status: {other}"),
+            }
+        }
+    }
+
     #[tokio::test]
     async fn archived_room_readers_keep_the_marker_time_and_never_become_chat_text() {
         let mut config = omtalk_xmpp::AccountConfig::new("me@localhost".parse().unwrap(), "unused");
@@ -1350,6 +1499,111 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn failed_history_write_does_not_consume_a_received_encrypted_message() {
+        let me: BareJid = "me@localhost".parse().unwrap();
+        let other: BareJid = "friend@localhost".parse().unwrap();
+        let mut config = omtalk_xmpp::AccountConfig::new(me.clone(), "unused");
+        config.server = omtalk_xmpp::Server::StartTls {
+            host: "127.0.0.1".into(),
+            port: 9,
+        };
+        let (mut accounts, _events) = omtalk_xmpp::Accounts::new();
+        let local = omemo::OwnKeys::generate(0).unwrap();
+        let remote = omemo::OwnKeys::generate(0).unwrap();
+        let mut session = omemo::Session::initiate(&remote, &local.bundle()).unwrap();
+        let encrypted = message::encrypt(
+            remote.device_id,
+            b"saved later",
+            [(local.device_id, &mut session)],
+        )
+        .unwrap();
+        let omemo = Omemo::new(accounts.add(config).await, State::new(local));
+        let mut tries = 0;
+        for _ in 0..2 {
+            let envelope = envelope::Envelope {
+                peer: other.clone(),
+                sender: other.clone(),
+                nick: None,
+                direction: Direction::Incoming,
+                content: Content::Omemo(encrypted.clone()),
+                meta: Default::default(),
+            };
+            let result = omemo
+                .open_envelope(envelope, Some(99), Some("server-id".into()), |message| {
+                    assert_eq!(message.text.as_deref(), Some("saved later"));
+                    assert_eq!(message.archive_id.as_deref(), Some("server-id"));
+                    assert_eq!(message.at, Some(99));
+                    tries += 1;
+                    Err(crate::PersistError("history unavailable".into()))
+                })
+                .await;
+            assert!(matches!(result, Err(Error::Persist(_))));
+        }
+        assert_eq!(tries, 2, "the retry must still deliver the decrypted text");
+    }
+
+    #[tokio::test]
+    async fn audit_fresh_session_cursor() {
+        let me: BareJid = "me@localhost".parse().unwrap();
+        let mut config = omtalk_xmpp::AccountConfig::new(me.clone(), "unused");
+        config.server = omtalk_xmpp::Server::StartTls {
+            host: "127.0.0.1".into(),
+            port: 9,
+        };
+        let (mut accounts, _events) = omtalk_xmpp::Accounts::new();
+        let omemo = Omemo::new(
+            accounts.add(config).await,
+            State::new(omemo::OwnKeys::generate(0).unwrap()),
+        );
+        omemo.set_archive_position(&me, "A").await.unwrap();
+        omemo.caught_up.lock().await.ready.insert(me.clone());
+        let epoch = omemo.caught_up.lock().await.epoch;
+        omemo
+            .handle(&Event::Online {
+                jid: "me@localhost/desktop".parse().unwrap(),
+                resumed: true,
+            })
+            .await
+            .unwrap();
+        assert!(omemo.archive_session(epoch).await.unwrap().ready.contains(&me));
+        omemo
+            .handle(&Event::Online {
+                jid: "me@localhost/desktop".parse().unwrap(),
+                resumed: false,
+            })
+            .await
+            .unwrap();
+        assert!(omemo.archive_session(epoch).await.is_err());
+        let stanza:omtalk_xmpp::Element=r#"<message xmlns='jabber:client' from='friend@localhost/phone' to='me@localhost/desktop' type='chat'><body>new</body><stanza-id xmlns='urn:xmpp:sid:0' by='me@localhost' id='C'/></message>"#.parse().unwrap();
+        let m = omemo
+            .handle(&Event::Message(Box::new(stanza.try_into().unwrap())))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(m.archive_id.as_deref(), Some("C"));
+        let position = omemo.state.lock().await.archive_positions.get(&me).cloned();
+        assert_eq!(position.as_deref(), Some("A"));
+        omemo.caught_up.lock().await.ready.insert(me.clone());
+        let stanza: omtalk_xmpp::Element = r#"<message xmlns='jabber:client' from='friend@localhost/phone' to='me@localhost/desktop' type='chat'><body>unsaved</body><stanza-id xmlns='urn:xmpp:sid:0' by='me@localhost' id='D'/></message>"#.parse().unwrap();
+        let result = omemo
+            .handle_with(&Event::Message(Box::new(stanza.try_into().unwrap())), |_| {
+                Err(crate::PersistError("write failed".into()))
+            })
+            .await;
+        assert!(result.is_err());
+        omemo.live_archive_position(&me, "E").await.unwrap();
+        assert_eq!(
+            omemo
+                .state
+                .lock()
+                .await
+                .archive_positions
+                .get(&me)
+                .map(String::as_str),
+            Some("A")
+        );
+    }
     fn encrypted(payload: bool) -> xml::Encrypted {
         xml::Encrypted {
             header: xml::Header {

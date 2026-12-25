@@ -7,12 +7,14 @@ mod closed;
 mod folders;
 mod history;
 mod kept;
+mod lock;
 mod reactions;
 mod read;
 mod seen;
 
 pub use folders::Folder;
 pub use history::{ChatSummary, Delivery, StoredMessage};
+pub use lock::lock_account;
 pub use reactions::StoredReactions;
 pub use read::ReadPoint;
 
@@ -118,6 +120,9 @@ impl Store {
         db.pragma_update(None, "journal_mode", "WAL")?;
         db.pragma_update(None, "synchronous", "NORMAL")?;
         migrate(&mut db)?;
+        // Optional metadata. Older schema-17 clients can still read and
+        // write the original history, including IRC bridge conversations.
+        db.execute_batch(history::HISTORY_EXTENSIONS)?;
         Ok(Self {
             db: Arc::new(Mutex::new(db)),
         })
@@ -341,6 +346,38 @@ impl Persist for AccountOmemo {
 mod tests {
     use super::*;
 
+    #[test]
+    #[ignore = "manual timing on synthetic histories"]
+    fn audit_store_scaling() {
+        use std::time::Instant;
+        let me = jid("me@example.org");
+        let chat = jid("room@example.org");
+        for n in [1000, 10000, 50000] {
+            let d = tempfile::tempdir().unwrap();
+            let store = Store::open(&d.path().join("scale.db")).unwrap();
+            store.db.lock().unwrap().execute("WITH RECURSIVE seq(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM seq WHERE i < ?1)
+                INSERT INTO messages(account,chat,sender,nick,outgoing,encrypted,body,at,id,archive_id)
+                SELECT 'me@example.org','room@example.org','alice@example.org','alice',0,0,'Короткое сообщение '||i,i,'id'||i,'a'||i FROM seq",[n]).unwrap();
+            let mut messages = store.recent_messages(&me, &chat, 1).unwrap();
+            let mut msg = messages.pop().unwrap();
+            let now = Instant::now();
+            for i in n + 1..=n + 50 {
+                msg.at = i;
+                msg.id = Some(format!("id{i}"));
+                msg.archive_id = Some(format!("a{i}"));
+                store.save_message(&me, &msg).unwrap();
+            }
+            let append = now.elapsed();
+            let now = Instant::now();
+            let found = store.search(&me, &chat, "сообщение", 200).unwrap();
+            let search = now.elapsed();
+            assert_eq!(found.len(), 200);
+            eprintln!(
+                "N={n}, 50 writes={append:?}, search 200 matches={search:?}, SQLite={}",
+                rusqlite::version()
+            );
+        }
+    }
     fn jid(text: &str) -> BareJid {
         text.parse().unwrap()
     }

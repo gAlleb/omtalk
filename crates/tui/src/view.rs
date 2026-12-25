@@ -30,8 +30,8 @@ use crate::theme;
 const FOLD_LEFT_BELOW: u16 = 50;
 const FOLD_RIGHT_BELOW: u16 = 90;
 
-/// Fetched pictures, by link, ready for the terminal's graphics.
-pub type Pictures = HashMap<String, StatefulProtocol>;
+mod pictures;
+pub use pictures::Pictures;
 
 /// Rows a picture takes in the conversation, and its widest.
 const PICTURE_ROWS: usize = 10;
@@ -445,7 +445,7 @@ fn center_pane(frame: &mut Frame, app: &mut App, area: Rect, pictures: &mut Pict
         Some(chat) => (chat.title(), chat.jid.to_string()),
         None => ("omtalk".to_owned(), String::new()),
     };
-    let scrolled = app.current().is_some_and(|c| c.scroll > 0);
+    let scrolled = app.current().is_some_and(|c| c.scroll > 0 || c.has_newer);
     let mut block = pane(&title, app.focus == Focus::Messages);
     if !subtitle.is_empty() {
         block = block.title(
@@ -529,6 +529,12 @@ fn center_pane(frame: &mut Frame, app: &mut App, area: Rect, pictures: &mut Pict
                 &ready,
                 &own,
                 Look {
+                    // Each message takes at least one row. Keep a spare above
+                    // the viewport so the paging affordance cannot show early.
+                    tail: chat
+                        .jump_to
+                        .is_none()
+                        .then(|| chat.scroll.saturating_add(inner.height as usize + 1)),
                     compact: app.compact,
                     new_since: chat.new_since,
                     peer: peer.as_deref(),
@@ -557,10 +563,14 @@ fn center_pane(frame: &mut Frame, app: &mut App, area: Rect, pictures: &mut Pict
             let max_scroll = rows.len().saturating_sub(height);
             let chat = &mut app.chats[index];
             // Shown from a search result: that message at the top.
+            let jump_rowid = chat.jump_rowid.take();
             if let Some(at) = chat.jump_to.take()
                 && let Some(row) = rows.iter().position(|r| {
-                    r.line
-                        .is_some_and(|l| chat.lines.get(l).is_some_and(|l| l.at >= at))
+                    r.line.is_some_and(|l| {
+                        chat.lines
+                            .get(l)
+                            .is_some_and(|l| jump_rowid.map_or(l.at >= at, |id| l.rowid == Some(id)))
+                    })
                 })
             {
                 // A row above it in sight too: the "new" line, or what led to the hit.
@@ -1117,6 +1127,8 @@ impl Row {
 /// How a chat is drawn beyond its lines.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Look<'a> {
+    /// Limit wrapping to a suffix, still resolving replies against the full chat.
+    pub tail: Option<usize>,
     /// Time and name on a message's first line (`ui.compact`).
     pub compact: bool,
     /// The "new" line above the first message at or after this.
@@ -1144,6 +1156,7 @@ pub fn message_rows(
     look: Look<'_>,
 ) -> Vec<Row> {
     let Look {
+        tail,
         compact,
         new_since,
         peer,
@@ -1155,23 +1168,38 @@ pub fn message_rows(
     } = look;
     // In a direct chat the other side goes by the name the chat list has for them (the
     // roster's, the one they gave themselves), not by what the message came with.
-    let shown = |l: &Line| match (peer, own_name) {
-        (Some(peer), _) if !l.outgoing => peer.to_owned(),
-        // One's own, "me" when kept: by the name others see.
-        (_, Some(name)) if l.outgoing && ["me", "я"].contains(&l.who.as_str()) => name.to_owned(),
-        _ => l.who.clone(),
-    };
-    let mut new_line = new_since;
+    fn name<'a>(l: &'a Line, peer: Option<&'a str>, own_name: Option<&'a str>) -> &'a str {
+        match (peer, own_name) {
+            (Some(peer), _) if !l.outgoing => peer,
+            (_, Some(name)) if l.outgoing && matches!(l.who.as_str(), "me" | "я") => name,
+            _ => &l.who,
+        }
+    }
+    let shown = |l: &Line| name(l, peer, own_name).to_owned();
+    let offset = lines.len().saturating_sub(tail.unwrap_or(lines.len()));
+    let mut new_line = new_since.filter(|&since| {
+        !lines[..offset]
+            .iter()
+            .any(|l| !l.notice && !l.outgoing && l.at >= since)
+    });
     let mut rows = Vec::new();
-    let mut last_day = None;
+    let mut last_day = lines[..offset]
+        .last()
+        .and_then(|l| Local.timestamp_opt(l.at, 0).single())
+        .map(|t| t.date_naive());
     // Compact: "16:31   mrak  text", the names in a column as wide as the widest here.
-    let nick_width = lines
-        .iter()
-        .filter(|l| !l.notice)
-        .map(|l| shown(l).width().max(1))
-        .max()
-        .unwrap_or(1)
-        .min(NICK_COLUMN);
+    let nick_width = if compact {
+        lines
+            .iter()
+            .filter(|l| !l.notice)
+            .map(|l| name(l, peer, own_name).width().max(1))
+            .max()
+            .unwrap_or(1)
+            .min(NICK_COLUMN)
+            .min(width.saturating_sub(10).max(1))
+    } else {
+        0
+    };
     let gutter = if compact {
         "00:00 ".len() + nick_width + 2
     } else {
@@ -1191,8 +1219,8 @@ pub fn message_rows(
     };
     let content_width = body_width.saturating_sub(reader_space).max(1);
     // Where each message's rows begin, to tell afterwards which rows are whose.
-    let mut starts = Vec::with_capacity(lines.len());
-    for line in lines {
+    let mut starts = Vec::with_capacity(lines.len() - offset);
+    for line in &lines[offset..] {
         let time = Local.timestamp_opt(line.at, 0).single();
         let day = time.map(|t| t.date_naive());
         if day != last_day {
@@ -1300,7 +1328,45 @@ pub fn message_rows(
                 push_delivery(&mut rows, line, room, true, body_width, gutter, false);
             }
         }
-        let marker = icons.plain_mark;
+        // A short text keeps the familiar inline labels. For other content
+        // render them once before the body, including pictures and /me. Never
+        // prepend a label to a line that has already filled the available width.
+        let warning = tr!("⚠ unverified device · ", "⚠ непроверенное устройство · ");
+        let edited = tr!("edited · ", "изм. · ");
+        let mut marker = icons.plain_mark;
+        let mut label = |text: &str, colour| {
+            for part in wrap(text.trim_end_matches(" · "), content_width) {
+                rows.push(
+                    TextLine::from(vec![
+                        Span::raw(pad.clone()),
+                        Span::styled(part, Style::default().fg(colour)),
+                    ])
+                    .into(),
+                );
+            }
+        };
+        if !line.encrypted && marker.width() + 2 > content_width {
+            label(marker, theme::warn());
+            marker = "";
+        }
+        let inline = (line.untrusted || line.edited)
+            && line.media.is_none()
+            && crate::app::action_of(&line.text).is_none()
+            && !line.text.contains('\n')
+            && !line.text.starts_with('>')
+            && line.text.width()
+                + usize::from(!line.encrypted) * marker.width()
+                + usize::from(line.untrusted) * warning.width()
+                + usize::from(line.edited) * edited.width()
+                <= content_width;
+        if !inline {
+            if line.untrusted {
+                label(warning, theme::warn());
+            }
+            if line.edited {
+                label(edited, theme::dim());
+            }
+        }
         // A picture from an ordinary link: the link first, as the message it is, then
         // the picture under it.
         if let Some(slot) = line.media.as_ref().filter(|s| s.preview) {
@@ -1618,14 +1684,18 @@ pub fn message_rows(
                     Vec::new(),
                     styled_wrap(text, text_width, Style::default().fg(theme::text()), &ranges),
                 ),
-                Block::Quote(depth, text) => (
-                    vec![Span::styled(
-                        "▎ ".repeat(depth),
-                        Style::default().fg(theme::accent()),
-                    )],
-                    styled_wrap(text, text_width.saturating_sub(2 * depth).max(1), quoted, &ranges),
-                ),
-                Block::Pre(text) => (vec![Span::raw(pad.clone())], {
+                Block::Quote(depth, text) => {
+                    // Leave room for a wide character even in a deeply nested reply.
+                    let indent = depth.min(text_width.saturating_sub(2) / 2);
+                    (
+                        vec![Span::styled(
+                            "▎ ".repeat(indent),
+                            Style::default().fg(theme::accent()),
+                        )],
+                        styled_wrap(text, text_width - 2 * indent, quoted, &ranges),
+                    )
+                }
+                Block::Pre(text) => (vec![Span::raw("  ")], {
                     let mut highlight = mention_style(&ranges);
                     wrap_styles(text, text_width.saturating_sub(2).max(1), |at| {
                         highlight(at, Style::default().fg(theme::accent()))
@@ -1646,18 +1716,12 @@ pub fn message_rows(
                     spans.push(Span::raw(" ".repeat(marker.width())));
                 }
                 // From a device refused or not decided on.
-                if line.untrusted && first {
-                    spans.push(Span::styled(
-                        tr!("⚠ unverified device · ", "⚠ непроверенное устройство · "),
-                        Style::default().fg(theme::warn()),
-                    ));
+                if inline && line.untrusted && first {
+                    spans.push(Span::styled(warning, Style::default().fg(theme::warn())));
                 }
                 // Corrected since (XEP-0308).
-                if line.edited && first {
-                    spans.push(Span::styled(
-                        tr!("edited · ", "изм. · "),
-                        Style::default().fg(theme::dim()),
-                    ));
+                if inline && line.edited && first {
+                    spans.push(Span::styled(edited, Style::default().fg(theme::dim())));
                 }
                 spans.extend(lead.iter().cloned());
                 spans.extend(styled);
@@ -1682,8 +1746,9 @@ pub fn message_rows(
         row.who = Some((who, gutter as u16));
     }
     // Every row of a message knows which message it is.
-    for (index, start) in starts.iter().enumerate() {
-        let end = starts.get(index + 1).copied().unwrap_or(rows.len());
+    for (local, start) in starts.iter().enumerate() {
+        let index = offset + local;
+        let end = starts.get(local + 1).copied().unwrap_or(rows.len());
         for row in &mut rows[*start..end] {
             row.line = Some(index);
         }
@@ -4326,6 +4391,163 @@ mod tests {
             .join("\n")
     }
 
+    #[test]
+    fn audit_warning() {
+        let mut missed = vec![];
+        for compact in [false, true] {
+            for (s, file) in [
+                ("plain message", false),
+                ("/me waves", false),
+                ("https://example.org/a.zip", true),
+                ("https://example.org/x.ogg", true),
+                ("https://example.org/x.png", true),
+            ] {
+                let mut a = app_with_chat();
+                a.compact = compact;
+                let mut l = Line::message_sharing(1700000100, "bob".into(), s.into(), true, false, file);
+                l.untrusted = true;
+                a.push(0, l);
+                let shown = screen(&mut a, 135, 25);
+                if !shown.contains('⚠') {
+                    missed.push((compact, s))
+                }
+            }
+        }
+        assert!(missed.is_empty(), "no warning for {:?}", missed);
+    }
+    #[test]
+    fn audit_hidden_chars() {
+        for compact in [false, true] {
+            for (edited, untrusted) in [(false, false), (true, false), (false, true), (true, true)] {
+                for (width, ch) in [(120, 'X'), (80, 'Щ'), (45, '樹')] {
+                    let mut a = app_with_chat();
+                    a.compact = compact;
+                    let mut l =
+                        Line::message(1700000100, "bob".into(), ch.to_string().repeat(90), true, false);
+                    l.edited = edited;
+                    l.untrusted = untrusted;
+                    a.push(0, l);
+                    let shown = screen(&mut a, width, 25);
+                    // The status bar has its own X in the Ctrl+X help text.
+                    let count: usize = shown.lines().take(24).map(|row| row.matches(ch).count()).sum();
+                    assert_eq!(count, 90, "{shown}");
+                    assert_eq!(shown.contains('⚠'), untrusted);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn warnings_leave_the_whole_action_quote_link_and_code_visible() {
+        let payload = "Щ".repeat(90);
+        for compact in [false, true] {
+            for text in [
+                format!("/me {payload}"),
+                format!("> {payload}\nreview"),
+                format!("https://example.org/{payload}"),
+                format!("```\n{payload}\n```"),
+            ] {
+                let mut app = app_with_chat();
+                app.compact = compact;
+                let mut line = Line::message(1_700_000_100, "bob".into(), text, true, false);
+                line.edited = true;
+                line.untrusted = true;
+                app.push(0, line);
+                let shown = screen(&mut app, 52, 30);
+                assert_eq!(shown.matches('Щ').count(), 90, "{shown}");
+                assert!(shown.contains('⚠'), "{shown}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_save_in_progress_can_be_hidden_without_promising_cancellation() {
+        let mut app = app_with_chat();
+        app.file_save = Some(crate::file_save::SaveFile {
+            id: "save".into(),
+            source: "cached.png".into(),
+            target: "copy.png".into(),
+            cursor: 8,
+            confirm: true,
+            busy: true,
+            error: Some("Esc cancels".into()),
+        });
+        let shown = screen(&mut app, 100, 25);
+        assert!(shown.contains(tr!("[Hide]", "[Скрыть]")));
+        assert!(!shown.contains("Esc cancels"));
+        assert!(!shown.contains(tr!("[Cancel]", "[Отмена]")));
+    }
+
+    #[test]
+    fn wrapping_only_the_visible_tail_preserves_replies_indices_and_the_new_separator() {
+        let mut lines: Vec<_> = (0..100)
+            .map(|n| Line::message(1_700_000_100 + n, "bob".into(), format!("line {n}"), true, false))
+            .collect();
+        lines[0].who = "longest-name".into();
+        lines[0].id = Some("parent".into());
+        lines[95].reply_to = Some("parent".into());
+        lines[97].text = "https://example.org/long-reply".into();
+        for compact in [false, true] {
+            for new_since in [None, Some(lines[2].at), Some(lines[93].at)] {
+                let render = |tail| {
+                    message_rows(
+                        &lines,
+                        40,
+                        theme::nerd(),
+                        &|_| false,
+                        "me",
+                        Look {
+                            compact,
+                            new_since,
+                            tail,
+                            ..Look::default()
+                        },
+                    )
+                };
+                let all = render(None);
+                let short = render(Some(10));
+                assert!(short.len() < all.len());
+                for (a, b) in all[all.len() - short.len()..].iter().zip(&short) {
+                    assert_eq!(a.text, b.text);
+                    assert_eq!(a.line, b.line);
+                    assert_eq!(a.links, b.links);
+                }
+            }
+        }
+    }
+    #[test]
+    #[ignore = "manual timing on a fixed terminal size"]
+    fn audit_render_scaling() {
+        for n in [300, 1000, 5000] {
+            let mut a = app_with_chat();
+            a.chats[0].lines.clear();
+            for i in 0..n {
+                a.push(
+                    0,
+                    Line::message(
+                        1700000100 + i,
+                        "bob".into(),
+                        format!("Короткое сообщение номер {i}"),
+                        true,
+                        false,
+                    ),
+                );
+            }
+            let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+            let mut pics = Pictures::new();
+            for _ in 0..2 {
+                terminal.draw(|f| draw(f, &mut a, &mut pics)).unwrap();
+            }
+            let mut times = vec![];
+            for _ in 0..5 {
+                let start = std::time::Instant::now();
+                terminal.draw(|f| draw(f, &mut a, &mut pics)).unwrap();
+                times.push(start.elapsed());
+            }
+            times.sort();
+            eprintln!("N={n}, median redraw={:?}", times[2]);
+        }
+    }
     fn app_with_chat() -> App {
         let mut app = App::new(vec![jid("me@example.org")], Modifier::Ctrl, 26, 30);
         let me = jid("me@example.org");
@@ -4436,6 +4658,7 @@ mod tests {
             &jid("tanya@home.org"),
             &words,
             vec![crate::app::Found {
+                rowid: None,
                 at: 1_700_000_000,
                 who: "tanya".into(),
                 text: "привет".into(),
@@ -6185,12 +6408,14 @@ mod tests {
             .chars()
             .for_each(|c| drop(app.on_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE))));
         let closed = app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        assert_eq!(
-            closed,
-            [Action::CloseChat {
-                account: me.clone(),
-                jid: jid("anna@home.org")
-            }]
+        assert!(
+            matches!(closed.as_slice(),
+                [Action::CloseChat { account, jid: closed },
+                 Action::History { peer, .. }, Action::Devices { jid: devices, .. }, Action::BotInfo { .. }]
+                if account == &me && closed == &jid("anna@home.org")
+                    && peer == &jid("bert@home.org") && devices == peer
+            ),
+            "{closed:?}"
         );
         let titles = |app: &App| app.chats.iter().map(|c| c.title()).collect::<Vec<_>>();
         assert_eq!(titles(&app), ["bert", "carl"]);
@@ -6603,9 +6828,11 @@ mod tests {
         let opened = app.on_mouse(click(devices.x + 1, devices.y + 1));
         assert_eq!(
             opened,
-            [Action::Keys(Request::Load {
+            [Action::Keys(Request {
+                token: app.keys.as_ref().unwrap().token.clone(),
                 account: me.clone(),
-                peer: Some(jid("bob@home.org"))
+                peer: Some(jid("bob@home.org")),
+                operation: crate::keys::Operation::Load,
             })]
         );
 
@@ -6648,11 +6875,15 @@ mod tests {
         let asked = app.on_mouse(click(verify.x + 1, verify.y));
         assert_eq!(
             asked,
-            [Action::Keys(Request::Trust {
+            [Action::Keys(Request {
+                token: app.keys.as_ref().unwrap().token.clone(),
                 account: me.clone(),
-                owner: jid("bob@home.org"),
-                device: 12,
-                trust: Trust::Verified
+                peer: Some(jid("bob@home.org")),
+                operation: crate::keys::Operation::Trust {
+                    owner: jid("bob@home.org"),
+                    device: 12,
+                    trust: Trust::Verified
+                }
             })]
         );
         assert_eq!(app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)), []);
@@ -8541,11 +8772,13 @@ mod tests {
         );
         let found = vec![
             crate::app::Found {
+                rowid: None,
                 at: 50,
                 who: "bob".into(),
                 text: "встреча перенесена".into(),
             },
             crate::app::Found {
+                rowid: None,
                 at: 10,
                 who: "bob".into(),
                 text: "встреча в пять".into(),
@@ -9324,7 +9557,11 @@ fn recorder_window(frame: &mut Frame, app: &mut App, screen: Rect) {
         return;
     }
     let state = if r.recording {
-        tr!("Recording…", "Запись…")
+        if r.seconds >= crate::audio::RECORD_SECONDS as f64 - 30.0 {
+            tr!("Recording ends at 10:00", "Запись до 10:00")
+        } else {
+            tr!("Recording…", "Запись…")
+        }
     } else if r.busy {
         tr!("Finishing…", "Завершение…")
     } else if r.ready {
@@ -9567,7 +9804,9 @@ fn save_file_window(frame: &mut Frame, app: &mut App, screen: Rect) {
         )),
         TextLine::from(Span::styled(path, Style::default().fg(theme::accent()))),
     ];
-    if let Some(error) = &s.error {
+    // The replace confirmation still says "Esc cancels". Once writing has
+    // begun, closing this window only hides it.
+    if let Some(error) = s.error.as_ref().filter(|_| !s.busy) {
         for line in wrap(error, inner.width as usize).into_iter().take(2) {
             rows.push(TextLine::from(Span::styled(
                 line,
@@ -9590,7 +9829,11 @@ fn save_file_window(frame: &mut Frame, app: &mut App, screen: Rect) {
         } else {
             tr!("Save", "Сохранить")
         },
-        tr!("Cancel", "Отмена"),
+        if s.busy {
+            tr!("Hide", "Скрыть")
+        } else {
+            tr!("Cancel", "Отмена")
+        },
     ];
     let mut x = inner.x;
     for (i, label) in labels.into_iter().enumerate() {

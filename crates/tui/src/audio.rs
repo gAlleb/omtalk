@@ -19,7 +19,8 @@ use symphonia::core::{
 };
 
 const RATE: u32 = 48_000;
-const RECORD_LIMIT: usize = RATE as usize * 600;
+pub const RECORD_SECONDS: usize = 600;
+const RECORD_LIMIT: usize = RATE as usize * RECORD_SECONDS;
 
 pub fn supported(path: &Path) -> bool {
     path.extension().and_then(|s| s.to_str()).is_some_and(|e| {
@@ -46,6 +47,12 @@ pub enum Command {
     Toggle(PathBuf),
     Stop,
     Seek(PathBuf, f64),
+    /// An upload finished while its local source was already open. Keep the
+    /// decoder, buffer, pause state and position, and accept controls by cache path.
+    UseCache {
+        source: PathBuf,
+        cached: PathBuf,
+    },
     Record(PathBuf),
     Finish,
     Cancel(PathBuf),
@@ -427,6 +434,18 @@ impl Playing {
         }
     }
 }
+fn cookie_path(explicit: Option<PathBuf>, config: Option<PathBuf>) -> Option<PathBuf> {
+    explicit
+        .filter(|p| p.is_file())
+        .or_else(|| {
+            config
+                .filter(|p| p.is_absolute())
+                .map(|p| p.join("pulse/cookie"))
+                .filter(|p| p.is_file())
+        })
+        .or_else(pulseaudio::cookie_path_from_env)
+}
+
 fn connect_audio() -> Result<Client, String> {
     let path = pulseaudio::socket_path_from_env().ok_or("no PulseAudio/PipeWire sound server")?;
     let socket = std::os::unix::net::UnixStream::connect(path).map_err(err)?;
@@ -436,8 +455,19 @@ fn connect_audio() -> Result<Client, String> {
     socket
         .set_write_timeout(Some(Duration::from_secs(3)))
         .map_err(err)?;
-    let cookie = pulseaudio::cookie_path_from_env().and_then(|p| std::fs::read(p).ok());
-    Client::new_unix(c"omtalk", socket, cookie).map_err(err)
+    let cookie = cookie_path(
+        std::env::var_os("PULSE_COOKIE").map(PathBuf::from),
+        std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from),
+    )
+    .map(std::fs::read)
+    .transpose()
+    .map_err(|e| format!("PulseAudio cookie: {e}"))?;
+    Client::new_unix(c"omtalk", socket, cookie).map_err(|e| {
+        trf!(
+            "{e}. Check PulseAudio/PipeWire and PULSE_COOKIE",
+            "{e}. Проверьте PulseAudio/PipeWire и путь PULSE_COOKIE"
+        )
+    })
 }
 fn wait<T>(future: impl std::future::Future<Output = pulseaudio::Result<T>>) -> Result<T, String> {
     // This runtime is confined to the audio worker; the protocol has its own reactor.
@@ -553,6 +583,9 @@ impl Recording {
                 .level
                 .max((chunk.iter().copied().map(f32::abs).fold(0.0, f32::max) * 8.0).min(8.0) as u8);
             self.writer.push(&chunk)?;
+            if self.writer.full() {
+                break;
+            }
         }
         Ok(())
     }
@@ -607,10 +640,14 @@ impl VoiceWriter {
             preskip,
         })
     }
+    fn full(&self) -> bool {
+        self.samples == RECORD_LIMIT
+    }
+
     fn push(&mut self, samples: &[f32]) -> Result<(), String> {
-        if self.samples + samples.len() > RECORD_LIMIT {
-            return Err("recording limit: 10 minutes".into());
-        }
+        // A device can supply a fragment straddling the cutoff. Keep exactly
+        // the allowed prefix and let the worker finish this draft normally.
+        let samples = &samples[..samples.len().min(RECORD_LIMIT - self.samples)];
         self.samples += samples.len();
         self.pending.extend_from_slice(samples);
         while self.pending.len() >= 960 {
@@ -694,6 +731,7 @@ fn worker(rx: mpsc::Receiver<Command>, report: impl Fn(Event)) {
                 Err(_) => break,
             }
         };
+        let finishing = matches!(command, Some(Command::Finish));
         let result: Result<(), String> = (|| {
             match command {
                 Some(Command::Quit) => return Err("__quit".into()),
@@ -733,6 +771,12 @@ fn worker(rx: mpsc::Receiver<Command>, report: impl Fn(Event)) {
                     playing = None;
                     playing = Some(Playing::new(path, seconds)?);
                 }
+                Some(Command::UseCache { source, cached }) => {
+                    if let Some(p) = playing.as_mut().filter(|p| p.path == source) {
+                        p.path = cached;
+                        report(Event::Playback(p.snapshot()));
+                    }
+                }
                 Some(Command::Record(path)) => {
                     playing = None;
                     if recording.is_some() {
@@ -747,20 +791,8 @@ fn worker(rx: mpsc::Receiver<Command>, report: impl Fn(Event)) {
                     }
                 }
                 Some(Command::Finish) => {
-                    if let Some(mut r) = recording.take() {
-                        let result = wait(r.device.cork())
-                            .and_then(|_| r.drain())
-                            .and_then(|_| r.writer.finish());
-                        if let Err(e) = result {
-                            let _ = std::fs::remove_file(&r.path);
-                            return Err(e);
-                        }
-                        report(Event::Recorded {
-                            path: r.path.clone(),
-                            seconds: r.seconds(),
-                            level: 0,
-                            done: true,
-                        });
+                    if let Some(r) = &recording {
+                        wait(r.device.cork())?;
                     }
                 }
                 Some(Command::Cancel(path)) => {
@@ -781,6 +813,16 @@ fn worker(rx: mpsc::Receiver<Command>, report: impl Fn(Event)) {
             }
             if let Some(r) = recording.as_mut() {
                 r.drain()?;
+                if finishing || r.writer.full() {
+                    r.writer.finish()?;
+                    report(Event::Recorded {
+                        path: r.path.clone(),
+                        seconds: r.seconds(),
+                        level: 0,
+                        done: true,
+                    });
+                    recording = None;
+                }
             }
             Ok(())
         })();
@@ -866,6 +908,47 @@ mod tests {
 }
 
 #[cfg(test)]
+mod audit_limits {
+    use super::*;
+
+    #[test]
+    fn explicit_cookie_precedes_xdg_and_xdg_precedes_the_home_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let xdg = dir.path().join("pulse/cookie");
+        let explicit = dir.path().join("explicit");
+        std::fs::create_dir(xdg.parent().unwrap()).unwrap();
+        std::fs::write(&xdg, []).unwrap();
+        std::fs::write(&explicit, []).unwrap();
+        let config = Some(dir.path().to_owned());
+        assert_eq!(
+            cookie_path(Some(explicit.clone()), config.clone()),
+            Some(explicit)
+        );
+        assert_eq!(cookie_path(None, config), Some(xdg));
+    }
+
+    #[test]
+    fn audit_voice_limit() {
+        let d = tempfile::tempdir().unwrap();
+        for extra in [0, 157] {
+            let path = d.path().join(format!("test-{extra}.ogg"));
+            let mut w = VoiceWriter::new(&path).unwrap();
+            for _ in 1..RECORD_LIMIT / 960 {
+                w.push(&[0.0; 960]).unwrap();
+            }
+            assert!(!w.full());
+            w.push(&vec![0.0; 960 + extra]).unwrap();
+            assert!(w.full());
+            w.push(&[0.0; 960]).unwrap();
+            assert_eq!(w.samples, RECORD_LIMIT);
+            w.finish().unwrap();
+            drop(w);
+            assert_eq!(inspect(&path).unwrap().seconds, RECORD_SECONDS as f64);
+        }
+    }
+}
+
+#[cfg(test)]
 mod device_tests {
     use super::*;
     /// Run explicitly with an isolated PulseAudio/PipeWire null sink and its
@@ -909,9 +992,16 @@ mod device_tests {
         until(&|e| matches!(e,Event::Recorded{seconds,done:false,..}if *seconds>0.05));
         engine.send(Command::Toggle(source.clone()));
         until(&|e| matches!(e,Event::Playback(p)if p.playing&&p.seconds>0.3));
-        engine.send(Command::Toggle(source.clone()));
-        until(&|e| matches!(e,Event::Playback(p)if !p.playing&&!p.stopped));
-        engine.send(Command::Seek(source.clone(), 1.5));
+        let cached = dir.path().join("cached.ogg");
+        std::fs::rename(&source, &cached).unwrap();
+        engine.send(Command::UseCache {
+            source,
+            cached: cached.clone(),
+        });
+        until(&|e| matches!(e,Event::Playback(p)if p.path==cached && p.playing && p.seconds>0.3));
+        engine.send(Command::Toggle(cached.clone()));
+        until(&|e| matches!(e,Event::Playback(p)if p.path==cached && !p.playing && !p.stopped));
+        engine.send(Command::Seek(cached, 1.5));
         until(&|e| matches!(e,Event::Playback(p)if p.playing&&p.seconds>=1.5));
         engine.send(Command::Stop);
         until(&|e| matches!(e,Event::Playback(p)if p.stopped&&p.seconds==0.0));

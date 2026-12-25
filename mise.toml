@@ -25,7 +25,16 @@ timeout 120 sh -c 'until docker logs omtalk-test-prosody 2>&1 | grep -q "Activat
 [tasks.test]
 description = "Все тесты: сверка с python-omemo и интеграция с Prosody"
 depends = ["setup", "prosody"]
-run = "cargo test --workspace"
+run = """
+set -e
+cargo test --workspace --locked --all-features --no-fail-fast
+cargo build --locked -p omtalk
+python3 tests/terminal.py "${CARGO_TARGET_DIR:-target}/debug/omtalk"
+"""
+
+[tasks.test-audio]
+description = "Проверить аудио на отдельном виртуальном устройстве PipeWire"
+run = "bash tests/audio.sh"
 
 [tasks.build-arm]
 description = "Собрать omtalk для 64-битного ARM (Raspberry Pi 4/5 и т.п.): один статический файл"

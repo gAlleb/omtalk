@@ -476,7 +476,24 @@ impl Settings {
 /// it was (comments too). The file is made if there is none. Setting `[notify]
 /// bell_on` drops the older `[ui] bell`, which would otherwise override it on start.
 pub fn write(path: &std::path::Path, section: &str, key: &str, value: &Written) -> Result<(), String> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
     use toml_edit::{DocumentMut, Item, Table, value as v};
+    // Different accounts may share this file across processes. Lock a stable
+    // sibling: the config inode itself changes on every atomic rename.
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    let mut lock_path = path.as_os_str().to_owned();
+    lock_path.push(".lock");
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .mode(0o600)
+        .open(lock_path)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    lock.lock().map_err(|e| format!("{}: {e}", path.display()))?;
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
@@ -516,19 +533,25 @@ pub fn write(path: &std::path::Path, section: &str, key: &str, value: &Written) 
     {
         ui.remove("bell");
     }
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let fresh = path.with_extension(format!("toml.new.{}", omtalk_xmpp::receipts::new_id()));
+    let mut file = std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(&fresh)
+        .map_err(|e| format!("{}: {e}", fresh.display()))?;
+    let result = (|| {
+        if let Ok(meta) = std::fs::metadata(path) {
+            file.set_permissions(meta.permissions())?;
+        }
+        file.write_all(doc.to_string().as_bytes())?;
+        file.sync_all()?;
+        std::fs::rename(&fresh, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(fresh);
     }
-    // Whole or not at all: a new file next to it, then put in its place.
-    // A name of its own: two settings changed at once must not write the same file.
-    static WRITES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-    let n = WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let fresh = path.with_extension(format!("toml.new.{}.{n}", std::process::id()));
-    std::fs::write(&fresh, doc.to_string()).map_err(|e| format!("{}: {e}", fresh.display()))?;
-    if let Ok(meta) = std::fs::metadata(path) {
-        let _ = std::fs::set_permissions(&fresh, meta.permissions());
-    }
-    std::fs::rename(&fresh, path).map_err(|e| format!("{}: {e}", path.display()))
+    result.map_err(|e| format!("{}: {e}", path.display()))
 }
 
 #[cfg(test)]
